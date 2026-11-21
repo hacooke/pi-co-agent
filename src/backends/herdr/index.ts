@@ -1,0 +1,302 @@
+/**
+ * HerdrBackend implementation of CoAgentBackend.
+ */
+import type {
+    CoAgentBackend,
+    SpawnParams,
+    CoAgentHandle,
+    BackendContext,
+    CommandResult,
+    CoAgentBackendKind,
+    CoAgentResult,
+    HerdrBackendOptions,
+    HerdrSpawnResult,
+} from '../../types.js';
+import { err, ok } from '../../result.js';
+import type { HcLsResult, HcTerminal } from './types.js';
+import { incrementName, kebabToSentence } from '../../utils.js';
+
+const HERDR_CORE = 'hc';
+
+export class HerdrBackend implements CoAgentBackend {
+    readonly kind: CoAgentBackendKind = 'herdr';
+
+    constructor(private readonly context: BackendContext) {}
+
+    private executor(args: string[], extraEnv?: Record<string, string>, timeoutMs?: number): Promise<CommandResult> {
+        const env = { ...this.context.defaultEnv, ...extraEnv };
+        return this.context.executor(args, env, timeoutMs);
+    }
+
+    async spawn(params: SpawnParams, harnessCmd: string[]): Promise<CoAgentResult<CoAgentHandle>> {
+        const nameResult = await this.generateTerminalName(params.name);
+        if (!nameResult.ok) {
+            return nameResult;
+        }
+
+        const herdrOptions = (params.backendOptions?.herdr ?? {}) as HerdrBackendOptions;
+        const space = herdrOptions.space;
+        const noParent = herdrOptions.noParent ?? true; // default true
+        const noNotify = herdrOptions.noNotify ?? true; // default true
+
+        const cmd = [
+            HERDR_CORE,
+            'run',
+            '--bg',
+            '--json',
+            '--keep',
+            '--name',
+            `"${nameResult.value}"`,
+            ...(space ? ['--label', `herdr.space=${space}`] : []),
+            ...(noParent ? ['--no-parent'] : []),
+            ...(noNotify ? ['--no-notify'] : []),
+            '--',
+            ...harnessCmd,
+        ];
+
+        const timeoutMs = this.context.defaultTimeoutMs ?? 300000;
+        const result = await this.executor(cmd, undefined, timeoutMs);
+        if (result.exitCode !== 0) {
+            return err(`hc run failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
+        }
+
+        let parsed: any;
+        try {
+            parsed = JSON.parse(result.stdout);
+        } catch {
+            return err('hc run output was not valid JSON');
+        }
+        if (!parsed?.address) {
+            return err('No terminal address in hc run output');
+        }
+
+        const backendId = String(parsed.address);
+        const workerId = parsed.agent ? String(parsed.agent) : '';
+
+        // If space provided, find and rename the tab
+        let tab: string | undefined;
+        let tabName: string | undefined;
+        let tabRenamed = false;
+        let tabError: string | undefined;
+        let resolvedSpace: string | undefined = space;
+
+        if (space) {
+            const tabResult = await this.findAndRenameTab(backendId, space, params.name);
+            tab = tabResult.tab;
+            tabName = tabResult.tabName;
+            tabRenamed = tabResult.tabRenamed;
+            tabError = tabResult.tabError;
+            resolvedSpace = tabResult.space;
+        }
+
+        return ok({
+            backendId,
+            workerId: workerId || undefined,
+            status: 'running',
+            tab,
+            tabName,
+            tabRenamed,
+            space: resolvedSpace,
+            tabError,
+        } as HerdrSpawnResult);
+    }
+
+    private async findAndRenameTab(
+        terminalAddress: string,
+        spaceIdOrName: string,
+        agentName: string
+    ): Promise<{
+        tab?: string;
+        tabName?: string;
+        tabRenamed: boolean;
+        tabError?: string;
+        space?: string;
+    }> {
+        // Poll herdr-app ls to find the tab containing this terminal
+        let tabId: string | undefined;
+        let resolvedSpace: string | undefined;
+        let spaceName: string | undefined;
+
+        for (let attempt = 0; attempt < 15; attempt++) {
+            const lsResult = await this.executor(['herdr-app', 'ls']);
+            if (lsResult.exitCode === 0) {
+                try {
+                    const data = JSON.parse(lsResult.stdout) as { spaces: any[] };
+                    for (const space of data.spaces) {
+                        if (space.id === spaceIdOrName || space.name === spaceIdOrName) {
+                            resolvedSpace = space.id;
+                            spaceName = space.name;
+                            for (const tab of space.tabs) {
+                                for (const term of tab.terminals) {
+                                    if (term.terminal === terminalAddress) {
+                                        tabId = tab.id;
+                                        break;
+                                    }
+                                }
+                                if (tabId) break;
+                            }
+                            if (tabId) break;
+                        }
+                    }
+                    if (tabId) break;
+                } catch {
+                    // JSON parse error, continue polling
+                }
+            }
+            await new Promise(r => setTimeout(r, 300));
+        }
+
+        if (!tabId) {
+            return { tabRenamed: false, tabError: 'launched terminal tab not found in herdr-app ls' };
+        }
+
+        // Derive tab name: space name + agent name (kebab to sentence)
+        const derivedTabName = spaceName
+            ? `${spaceName} ${kebabToSentence(agentName)}`
+            : kebabToSentence(agentName);
+
+        // Rename the tab
+        const renameResult = await this.executor([
+            'herdr-app', 'do', 'tab.rename', '--id', tabId, '--name', derivedTabName,
+        ]);
+
+        let tabRenamed = false;
+        if (renameResult.exitCode !== 0) {
+            const result: any = { tab: tabId, tabName: derivedTabName, tabRenamed: false };
+            result.tabError = `herdr-app tab.rename failed: ${renameResult.stderr || renameResult.stdout}`;
+            if (resolvedSpace) result.space = resolvedSpace;
+            return result;
+        }
+
+        // Verify rename
+        for (let attempt = 0; attempt < 10; attempt++) {
+            const lsResult = await this.executor(['herdr-app', 'ls']);
+            if (lsResult.exitCode === 0) {
+                try {
+                    const data = JSON.parse(lsResult.stdout) as { spaces: any[] };
+                    for (const space of data.spaces) {
+                        for (const tab of space.tabs) {
+                            if (tab.id === tabId && tab.name === derivedTabName) {
+                                tabRenamed = true;
+                                break;
+                            }
+                        }
+                        if (tabRenamed) break;
+                    }
+                    if (tabRenamed) break;
+                } catch {
+                    // continue
+                }
+            }
+            await new Promise(r => setTimeout(r, 200));
+        }
+
+        const result: any = { tab: tabId, tabName: derivedTabName, tabRenamed };
+        if (!tabRenamed) {
+            result.tabError = 'tab.rename succeeded but renamed tab was not verified';
+        }
+        if (resolvedSpace) {
+            result.space = resolvedSpace;
+        }
+        return result;
+    }
+
+    async sendPrompt(handle: CoAgentHandle, prompt: string): Promise<CoAgentResult<void>> {
+        const cmd = [HERDR_CORE, 'send', handle.backendId, `"${prompt}"`];
+        try {
+            const result = await this.executor(cmd);
+            if (result.exitCode !== 0) {
+                return err(`hc send failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
+            }
+            return ok(undefined);
+        } catch (error: any) {
+            return err(`hc send failed: ${error.message}`);
+        }
+    }
+
+    async read(handle: CoAgentHandle): Promise<CoAgentResult<string>> {
+        const cmd = [HERDR_CORE, 'read', handle.backendId];
+        try {
+            const result = await this.executor(cmd);
+            if (result.exitCode !== 0) {
+                return err(`hc read failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
+            }
+            return ok(result.stdout);
+        } catch (error: any) {
+            return err(`hc read failed: ${error.message}`);
+        }
+    }
+
+    async getIdentity(handle: CoAgentHandle): Promise<CoAgentResult<CoAgentHandle>> {
+        const listResult = await this.listTerminals();
+        if (!listResult.ok) {
+            return listResult;
+        }
+        const terminal = listResult.value.find((t: HcTerminal) => t.address === handle.backendId);
+        if (!terminal) {
+            return ok({ ...handle, status: 'not_found' });
+        }
+
+        let status: CoAgentHandle['status'] = 'unknown';
+        switch (terminal.state) {
+            case 'live':
+                status = 'running';
+                break;
+            case 'finished':
+                switch (terminal.reason) {
+                    case 'killed':
+                        status = 'killed';
+                        break;
+                    default:
+                        status = 'finished';
+                }
+                break;
+        }
+        return ok({ ...handle, workerId: terminal.agent, status });
+    }
+
+    async cancel(handle: CoAgentHandle): Promise<CoAgentResult<void>> {
+        const cmd = [HERDR_CORE, 'kill', handle.backendId];
+        try {
+            const result = await this.executor(cmd);
+            if (result.exitCode !== 0) {
+                return err(`hc kill failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
+            }
+            return ok(undefined);
+        } catch (error: any) {
+            return err(`hc kill failed: ${error.message}`);
+        }
+    }
+
+    private async generateTerminalName(baseName: string): Promise<CoAgentResult<string>> {
+        let name = `co-agent-${baseName}`
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]/g, '')
+            .substring(0, 32);
+
+        const listResult = await this.listTerminals();
+        if (!listResult.ok) {
+            return listResult;
+        }
+        const terminals = listResult.value;
+        name = this.mutateNameUntilAllowed(name, terminals);
+        return ok(name);
+    }
+
+    private mutateNameUntilAllowed(name: string, terminals: HcTerminal[]): string {
+        if (terminals.some(t => t.name === name)) {
+            return this.mutateNameUntilAllowed(incrementName(name), terminals);
+        }
+        return name;
+    }
+
+    private async listTerminals(): Promise<CoAgentResult<HcTerminal[]>> {
+        const cmd = [HERDR_CORE, 'ls', '--all', '--json'];
+        const result = await this.executor(cmd);
+        if (result.exitCode !== 0) {
+            return err(`hc ls failed: ${result.stderr}`);
+        }
+        const parsed = JSON.parse(result.stdout) as HcLsResult;
+        return ok(parsed.terminals);
+    }
+}

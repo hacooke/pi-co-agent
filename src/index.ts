@@ -1,0 +1,21 @@
+/**
+ * pi-co-agent - Co-agent spawning and communication with pluggable backends.
+ *
+ * Main exports:
+ * - Backend interface + implementations
+ * - General protocol + tools
+ */
+
+// Backend interface + implementations (used by pi-workflows)
+export type { CoAgentBackend } from './types.js';
+export { createBackend, registerBackendClass, listBackendKinds } from './backends/index.js';
+export { HerdrBackend } from './backends/herdr/index.js';
+export type {
+    CoAgentConfig,
+    CoAgentIdentity,
+    CoAgentBackendKind,
+} from './types.js';
+
+// General protocol + tools (used by standalone agents)
+export * from './protocol/index.js';
+export { registerCoAgentTools } from './tools/index.js';
