@@ -19,3 +19,6 @@ export type {
 // General protocol + tools (used by standalone agents)
 export * from './protocol/index.js';
 export { registerCoAgentTools } from './tools/index.js';
+
+// High-level API for other extensions
+export * from './api.js';

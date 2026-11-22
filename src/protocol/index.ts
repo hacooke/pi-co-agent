@@ -46,19 +46,19 @@ export interface MessageCoAgentParams {
 }
 
 /**
- * Parameters for joining (waiting for completion of) a co-agent.
+ * Parameters for closing a co-agent (kill and optionally read output).
  */
-export interface JoinCoAgentParams {
+export interface CloseCoAgentParams {
     /** The backend ID (terminal address) of the co-agent */
     backendId: string;
-    /** Whether to read terminal content after joining */
+    /** Whether to read terminal content after closing */
     readContent?: boolean;
 }
 
 /**
- * Result of joining a co-agent.
+ * Result of closing a co-agent.
  */
-export interface JoinCoAgentResult {
+export interface CloseCoAgentResult {
     /** The final identity/status of the co-agent */
     identity: CoAgentHandle;
     /** Terminal content if readContent was true */
@@ -147,13 +147,13 @@ export async function messageCoAgent(
 }
 
 /**
- * Join a co-agent (wait for completion), optionally reading its terminal content.
+ * Close a co-agent (kill it), optionally reading its terminal content.
  * This cancels/kills the co-agent and returns its final status.
  */
-export async function joinCoAgent(
+export async function closeCoAgent(
     backend: CoAgentBackend,
-    params: JoinCoAgentParams
-): Promise<CoAgentResult<JoinCoAgentResult>> {
+    params: CloseCoAgentParams
+): Promise<CoAgentResult<CloseCoAgentResult>> {
     const handle: CoAgentHandle = {
         backendId: params.backendId,
         status: 'running',
