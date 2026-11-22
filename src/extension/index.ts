@@ -1,4 +1,4 @@
-import type { ExtensionAPI, Settings } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { registerCoAgentTools, initCoAgentApi, type CoAgentBackendKind } from '../index.js';
 
 declare module '@earendil-works/pi-coding-agent' {

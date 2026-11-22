@@ -68,9 +68,10 @@ export interface CloseCoAgentResult {
 /**
  * Build the pi harness command from spawn parameters.
  * This is backend-agnostic - the same command is passed to any backend's spawn().
+ * Returns full command array starting with 'pi'.
  */
 export function buildHarnessCommand(params: SpawnCoAgentParams): string[] {
-    const args: string[] = [];
+    const args: string[] = ['pi'];
 
     // Skills (multiple --skill flags)
     for (const skill of params.skills) {

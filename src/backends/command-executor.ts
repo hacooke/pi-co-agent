@@ -4,7 +4,6 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import type { SpawnParams } from '../types.js';
 
 export interface CommandExecutor {
     (args: string[], env?: Record<string, string>, timeoutMs?: number): Promise<CommandResult>;

@@ -5,7 +5,14 @@
 
 import type { ExtensionAPI, Settings } from '@earendil-works/pi-coding-agent';
 import { createBackend, createDefaultBackendContext } from './backends/index.js';
-import { spawnCoAgent, messageCoAgent, closeCoAgent, type SpawnCoAgentParams, type MessageCoAgentParams, type CloseCoAgentParams } from './protocol/index.js';
+import {
+    spawnCoAgent,
+    messageCoAgent,
+    closeCoAgent,
+    type SpawnCoAgentParams,
+    type MessageCoAgentParams,
+    type CloseCoAgentParams,
+} from './protocol/index.js';
 import type { CoAgentHandle, CoAgentResult, CoAgentBackendKind } from './types.js';
 
 /** Internal backend instance for the extension */
@@ -71,8 +78,4 @@ export type {
     MessageCoAgentParams,
     CloseCoAgentParams,
 } from './protocol/index.js';
-export type {
-    CoAgentHandle,
-    CoAgentResult,
-    CoAgentBackendKind,
-} from './types.js';
+export type { CoAgentHandle, CoAgentResult, CoAgentBackendKind } from './types.js';

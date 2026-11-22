@@ -124,7 +124,6 @@ export class HerdrBackend implements CoAgentBackend {
         // Poll herdr-app ls to find the tab containing this terminal
         let tabId: string | undefined;
         let resolvedSpace: string | undefined;
-        let spaceName: string | undefined;
 
         for (let attempt = 0; attempt < 15; attempt++) {
             const lsResult = await this.executor(['herdr-app', 'ls']);
@@ -134,7 +133,6 @@ export class HerdrBackend implements CoAgentBackend {
                     for (const space of data.spaces) {
                         if (space.id === spaceIdOrName || space.name === spaceIdOrName) {
                             resolvedSpace = space.id;
-                            spaceName = space.name;
                             for (const tab of space.tabs) {
                                 for (const term of tab.terminals) {
                                     if (term.terminal === terminalAddress) {

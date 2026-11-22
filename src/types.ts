@@ -62,7 +62,11 @@ export interface HerdrSpawnResult {
  */
 export interface BackendContext {
     /** Command executor (default: system_executor, overridden in tests) */
-    executor: (args: string[], env?: Record<string, string>, timeoutMs?: number) => Promise<CommandResult>;
+    executor: (
+        args: string[],
+        env?: Record<string, string>,
+        timeoutMs?: number
+    ) => Promise<CommandResult>;
     /** Default launch timeout in ms */
     defaultTimeoutMs?: number | undefined;
     /** Default environment variables for all spawned agents */

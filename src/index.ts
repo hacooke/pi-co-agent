@@ -10,11 +10,7 @@
 export type { CoAgentBackend } from './types.js';
 export { createBackend, registerBackendClass, listBackendKinds } from './backends/index.js';
 export { HerdrBackend } from './backends/herdr/index.js';
-export type {
-    CoAgentConfig,
-    CoAgentIdentity,
-    CoAgentBackendKind,
-} from './types.js';
+export type { CoAgentConfig, CoAgentIdentity, CoAgentBackendKind } from './types.js';
 
 // General protocol + tools (used by standalone agents)
 export * from './protocol/index.js';
