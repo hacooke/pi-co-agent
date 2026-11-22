@@ -1,6 +1,7 @@
 /**
  * HerdrBackend implementation of CoAgentBackend.
  */
+import { execFileSync } from 'node:child_process';
 import type {
     CoAgentBackend,
     SpawnParams,
@@ -23,7 +24,11 @@ export class HerdrBackend implements CoAgentBackend {
 
     constructor(private readonly context: BackendContext) {}
 
-    private executor(args: string[], extraEnv?: Record<string, string>, timeoutMs?: number): Promise<CommandResult> {
+    private executor(
+        args: string[],
+        extraEnv?: Record<string, string>,
+        timeoutMs?: number
+    ): Promise<CommandResult> {
         const env = { ...this.context.defaultEnv, ...extraEnv };
         return this.context.executor(args, env, timeoutMs);
     }
@@ -35,9 +40,11 @@ export class HerdrBackend implements CoAgentBackend {
         }
 
         const herdrOptions = (params.backendOptions?.herdr ?? {}) as HerdrBackendOptions;
-        const space = herdrOptions.space;
         const noParent = herdrOptions.noParent ?? true; // default true
         const noNotify = herdrOptions.noNotify ?? true; // default true
+
+        // Use provided space, or generate new space ID (sp + 32 hex)
+        const space = herdrOptions.space ?? this.generateSpaceId();
 
         const cmd = [
             HERDR_CORE,
@@ -57,7 +64,9 @@ export class HerdrBackend implements CoAgentBackend {
         const timeoutMs = this.context.defaultTimeoutMs ?? 300000;
         const result = await this.executor(cmd, undefined, timeoutMs);
         if (result.exitCode !== 0) {
-            return err(`hc run failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
+            return err(
+                `hc run failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`
+            );
         }
 
         let parsed: any;
@@ -147,17 +156,24 @@ export class HerdrBackend implements CoAgentBackend {
         }
 
         if (!tabId) {
-            return { tabRenamed: false, tabError: 'launched terminal tab not found in herdr-app ls' };
+            return {
+                tabRenamed: false,
+                tabError: 'launched terminal tab not found in herdr-app ls',
+            };
         }
 
-        // Derive tab name: space name + agent name (kebab to sentence)
-        const derivedTabName = spaceName
-            ? `${spaceName} ${kebabToSentence(agentName)}`
-            : kebabToSentence(agentName);
+        // Derive tab name from agent name only (space is implicit from tab position)
+        const derivedTabName = kebabToSentence(agentName);
 
         // Rename the tab
         const renameResult = await this.executor([
-            'herdr-app', 'do', 'tab.rename', '--id', tabId, '--name', derivedTabName,
+            'herdr-app',
+            'do',
+            'tab.rename',
+            '--id',
+            tabId,
+            '--name',
+            derivedTabName,
         ]);
 
         let tabRenamed = false;
@@ -206,7 +222,9 @@ export class HerdrBackend implements CoAgentBackend {
         try {
             const result = await this.executor(cmd);
             if (result.exitCode !== 0) {
-                return err(`hc send failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
+                return err(
+                    `hc send failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`
+                );
             }
             return ok(undefined);
         } catch (error: any) {
@@ -219,7 +237,9 @@ export class HerdrBackend implements CoAgentBackend {
         try {
             const result = await this.executor(cmd);
             if (result.exitCode !== 0) {
-                return err(`hc read failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
+                return err(
+                    `hc read failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`
+                );
             }
             return ok(result.stdout);
         } catch (error: any) {
@@ -260,7 +280,9 @@ export class HerdrBackend implements CoAgentBackend {
         try {
             const result = await this.executor(cmd);
             if (result.exitCode !== 0) {
-                return err(`hc kill failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`);
+                return err(
+                    `hc kill failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`
+                );
             }
             return ok(undefined);
         } catch (error: any) {
@@ -298,5 +320,41 @@ export class HerdrBackend implements CoAgentBackend {
         }
         const parsed = JSON.parse(result.stdout) as HcLsResult;
         return ok(parsed.terminals);
+    }
+
+    /** Derive Herdr space ID from working directory by matching space.folder */
+    private async deriveSpaceFromDirectory(directory: string): Promise<string | undefined> {
+        const realDir = await this.resolvePath(directory);
+        const lsResult = await this.executor(['herdr-app', 'ls']);
+        if (lsResult.exitCode !== 0) return undefined;
+        try {
+            const data = JSON.parse(lsResult.stdout) as { spaces: any[] };
+            for (const space of data.spaces) {
+                if (space.folder) {
+                    const spaceDir = await this.resolvePath(space.folder);
+                    if (spaceDir === realDir || realDir.startsWith(spaceDir + '/')) {
+                        return space.id;
+                    }
+                }
+            }
+        } catch {
+            // ignore parse errors
+        }
+        return undefined;
+    }
+
+    private async resolvePath(path: string): Promise<string> {
+        try {
+            return execFileSync('realpath', [path], { encoding: 'utf8' }).trim();
+        } catch {
+            return path;
+        }
+    }
+
+    private generateSpaceId(): string {
+        const hex = Array.from({ length: 32 }, () =>
+            Math.floor(Math.random() * 16).toString(16)
+        ).join('');
+        return `sp${hex}`;
     }
 }
