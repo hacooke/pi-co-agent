@@ -131,7 +131,7 @@ describe('herdr backend - spawn command generation', () => {
         expect(runCmd[3]).toBe('--json');
         expect(runCmd[4]).toBe('--keep');
         expect(runCmd[5]).toBe('--name');
-        expect(runCmd[6]).toMatch(/^"co-agent-dev/);
+        expect(runCmd[6]).toMatch(/^co-agent-dev/);
         expect(runCmd).toContain('--label');
         expect(runCmd).toContain('herdr.space=sp123');
         expect(runCmd).toContain('--no-parent');

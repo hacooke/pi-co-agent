@@ -74,6 +74,11 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
             ),
         }),
         execute: async (_toolCallId, params) => {
+            const parentTermId = process.env.HC_TERMINAL_ID;
+            let prompt_prefix = parentTermId
+                ? `You are a co-agent, report results back to your parent (backendId=${parentTermId}) via message_co_agent\n`
+                : '';
+            params.prompt = prompt_prefix + params.prompt;
             const result = await spawnCoAgentTask(params as SpawnCoAgentParams);
             if (!result.ok) {
                 return {
@@ -112,6 +117,11 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
             prompt: Type.String({ description: 'Message to send to the co-agent' }),
         }),
         execute: async (_toolCallId, params) => {
+            const parentTermId = process.env.HC_TERMINAL_ID;
+            let message_prefix = parentTermId
+                ? `Message from co-agent (backendId=${parentTermId})\n`
+                : '';
+            params.prompt = message_prefix + params.prompt;
             const result = await messageCoAgentTask(params as MessageCoAgentParams);
             if (!result.ok) {
                 return {

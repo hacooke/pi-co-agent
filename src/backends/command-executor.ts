@@ -17,6 +17,7 @@ export interface CommandResult {
 
 /**
  * Default system executor using execFileSync.
+ * args[0] is the command (e.g., 'hc', 'herdr-app'), args.slice(1) are its arguments.
  */
 export async function system_executor(
     args: string[],
@@ -24,8 +25,12 @@ export async function system_executor(
     timeoutMs?: number
 ): Promise<CommandResult> {
     const launchTimeoutMs = timeoutMs ?? 300000;
+    const [cmd, ...cmdArgs] = args;
+    if (!cmd) {
+        return { stdout: '', stderr: 'Empty command', exitCode: 1 };
+    }
     try {
-        const stdout = execFileSync('hc', args, {
+        const stdout = execFileSync(cmd, cmdArgs, {
             encoding: 'utf8',
             timeout: launchTimeoutMs,
             env: env ?? process.env,

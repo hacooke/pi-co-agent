@@ -11,9 +11,9 @@ declare module '@earendil-works/pi-coding-agent' {
 }
 
 export default function (pi: ExtensionAPI) {
-    // Initialize the high-level API
-    initCoAgentApi(pi);
-
-    // Register the tools
-    registerCoAgentTools(pi);
+    // Initialize the high-level API and register tools on session start
+    pi.on('session_start', async (_event, _ctx) => {
+        initCoAgentApi(pi);
+        registerCoAgentTools(pi);
+    });
 }

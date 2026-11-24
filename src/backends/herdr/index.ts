@@ -43,8 +43,11 @@ export class HerdrBackend implements CoAgentBackend {
         const noParent = herdrOptions.noParent ?? true; // default true
         const noNotify = herdrOptions.noNotify ?? true; // default true
 
-        // Use provided space, or generate new space ID (sp + 32 hex)
-        const space = herdrOptions.space ?? this.generateSpaceId();
+        // Use provided space, or derive from directory, or generate new space ID (sp + 32 hex)
+        const space =
+            herdrOptions.space ??
+            (await this.deriveSpaceFromDirectory(params.directory)) ??
+            this.generateSpaceId();
 
         const cmd = [
             HERDR_CORE,
@@ -53,7 +56,7 @@ export class HerdrBackend implements CoAgentBackend {
             '--json',
             '--keep',
             '--name',
-            `"${nameResult.value}"`,
+            nameResult.value,
             ...(space ? ['--label', `herdr.space=${space}`] : []),
             ...(noParent ? ['--no-parent'] : []),
             ...(noNotify ? ['--no-notify'] : []),
@@ -216,7 +219,7 @@ export class HerdrBackend implements CoAgentBackend {
     }
 
     async sendPrompt(handle: CoAgentHandle, prompt: string): Promise<CoAgentResult<void>> {
-        const cmd = [HERDR_CORE, 'send', handle.backendId, `"${prompt}"`];
+        const cmd = [HERDR_CORE, 'send', handle.backendId, prompt];
         try {
             const result = await this.executor(cmd);
             if (result.exitCode !== 0) {
