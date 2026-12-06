@@ -16,7 +16,6 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { err, ok } from './result.js';
 import {
-    CO_AGENT_LABELS,
     CO_AGENT_NAME_PREFIX,
     type CoAgentHandle,
     type CoAgentResult,
@@ -24,7 +23,7 @@ import {
     type SpawnParams,
     type TerminalInfo,
 } from './types.js';
-import type { InboxMessageType } from './inbox/index.js';
+import type { AgentMeta, InboxMessageType } from './inbox/index.js';
 import {
     CO_AGENT_DOORBELL,
     createInboxStore,
@@ -303,6 +302,22 @@ export async function registerCoAgentSelf(opts?: ApiOpts): Promise<CoAgentResult
 }
 
 /**
+ * This terminal's spawn record, when it was spawned as a co-agent by a
+ * parent (record written by spawnCoAgentTask next to the child's inbox).
+ * Replaces the backend PARENT label as the child->parent routing source.
+ * `key` is the terminal's inbox key — for named co-agents, the terminal name.
+ */
+export async function getSelfSpawnRecord(
+    opts?: ApiOpts
+): Promise<{ key: string; meta: AgentMeta } | undefined> {
+    const key = await resolveSelfInboxKey(opts);
+    if (!key) return undefined;
+    const store = await getInboxStore(opts);
+    const meta = await store.getMeta(key);
+    return meta ? { key, meta } : undefined;
+}
+
+/**
  * Drain this terminal's inbox (consume all pending messages, in seq order)
  * and acknowledge them immediately — the tool result IS the delivery, so no
  * lease wait is needed. Errors when this process is not in a backend terminal
@@ -474,24 +489,12 @@ export async function spawnCoAgentTask(
 ): Promise<CoAgentResult<CoAgentHandle>> {
     const backend = resolveBackend(opts);
     const defaultCwd = opts?.defaultCwd ?? getResolvedCoAgentConfig().defaultCwd;
-    // Stamp co-agent convention labels: managed marker + parent address when known
     const parentAddr = getSelfBackendId();
-    const labels: Record<string, string> = {
-        [CO_AGENT_LABELS.MANAGED]: '1',
-        ...(parentAddr ? { [CO_AGENT_LABELS.PARENT]: parentAddr } : {}),
-        ...params.labels,
-    };
     const spawnParams: SpawnParams = {
         name: params.name,
         directory: params.directory ?? defaultCwd,
         backendOptions: params.backendOptions,
-        labels,
     };
-    // A bare-harness child has no co-agent extension, so it cannot drain mail:
-    // stamp the label so senders fall back to direct injection.
-    if (params.bareHarness) {
-        spawnParams.labels = { ...spawnParams.labels, [CO_AGENT_LABELS.BARE]: '1' };
-    }
     // Protocol preamble only when the child can act on it (extension loaded,
     // parent known)
     const promptPrefix = params.bareHarness || !parentAddr ? '' : coAgentPromptPrefix();
@@ -500,15 +503,21 @@ export async function spawnCoAgentTask(
     // A successful spawn wires up both sides of the inbox: the child's inbox
     // (created before the child can drain, so early parent messages are never
     // lost to the direct fallback) and this terminal's own inbox, since from
-    // now on children may report back. Both best-effort; direct-send fallback
-    // still works if the store is unavailable.
+    // now on children may report back. The child's spawn record (parent, bare)
+    // replaces backend labels as the machine-local source of spawn-time facts.
+    // All best-effort; direct-send fallback still works if the store is
+    // unavailable.
     if (result.ok) {
         try {
             const store = await getInboxStore(opts);
             if (result.value.terminalName) {
-                await store.ensureInbox(
-                    inboxKeyOf(result.value.backendId, result.value.terminalName)
-                );
+                const childKey = inboxKeyOf(result.value.backendId, result.value.terminalName);
+                await store.ensureInbox(childKey);
+                await store.setMeta(childKey, {
+                    ...(parentAddr ? { parent: parentAddr } : {}),
+                    ...(params.bareHarness ? { bare: true } : {}),
+                    spawnedAt: Date.now(),
+                });
             }
             const selfKey = await resolveSelfInboxKey(opts);
             if (selfKey) await store.ensureInbox(selfKey);
@@ -527,7 +536,7 @@ export async function spawnCoAgentTask(
  * The target's extension drains the inbox at turn end or on the doorbell.
  *
  * Falls back to legacy direct injection (hc send with envelope) when the
- * target has no inbox: not found, bare harness (co-agent.bare label), never
+ * target has no inbox: not found, bare harness (per its spawn record), never
  * registered, remote (machine/t7 — inbox root is machine-local), or no usable
  * state root.
  */
@@ -544,15 +553,18 @@ export async function messageCoAgentTask(
     const targetIsRemote = isRemoteTarget(params.backendId);
     const inboxKey =
         info.ok && !targetIsRemote ? inboxKeyOf(info.value.address, info.value.name) : undefined;
-    const isBare = info.ok && info.value.labels?.[CO_AGENT_LABELS.BARE] === '1';
     let store: InboxStore | undefined;
     try {
         store = await getInboxStore(opts);
     } catch {
         store = undefined;
     }
+    // A bare-harness child cannot drain mail: its spawn record says so (the
+    // record replaces the backend label). No record + inbox => normal agent.
+    const targetMeta =
+        store && inboxKey ? await store.getMeta(inboxKey).catch(() => undefined) : undefined;
 
-    if (store && inboxKey && !isBare && (await store.hasInbox(inboxKey))) {
+    if (store && inboxKey && targetMeta?.bare !== true && (await store.hasInbox(inboxKey))) {
         // Attach the sender's inbox key so the receiver's ack can post a read
         // receipt back. External senders without an inbox skip receipts.
         const fromKey = await resolveSelfInboxKey(opts);
@@ -654,8 +666,8 @@ export async function interruptCoAgent(
 /**
  * List terminals known to the backend, optionally scoped.
  * 'co-agents': terminals marked by the co-agent label or name prefix.
- * 'children': co-agents spawned by this terminal (requires labels; errors when
- * this process is not itself a herdr terminal).
+ * 'children': co-agents whose spawn record names this terminal as parent
+ * (errors when this process is not itself a herdr terminal).
  */
 export async function listCoAgentTerminals(
     opts?: ApiOpts & { scope?: ListScope }
@@ -666,26 +678,25 @@ export async function listCoAgentTerminals(
     if (!result.ok) return result;
     if (scope === 'all') return result;
 
-    const isCoAgent = (t: TerminalInfo) =>
-        t.labels?.[CO_AGENT_LABELS.MANAGED] === '1' ||
-        (t.name?.startsWith(CO_AGENT_NAME_PREFIX) ?? false);
-    const candidates = result.value.filter(isCoAgent);
+    // Identification is the portable co-agent- name prefix; every spawned
+    // terminal gets one.
+    const candidates = result.value.filter(t => t.name?.startsWith(CO_AGENT_NAME_PREFIX) ?? false);
     if (scope === 'co-agents') return ok(candidates);
 
-    // scope === 'children': filter by parent label (needs per-terminal labels)
+    // scope === 'children': match spawn records naming this terminal as parent
     const selfAddr = getSelfBackendId();
     if (!selfAddr) {
         return err(
             'children scope requires this process to run inside a herdr terminal (HC_TERMINAL_ID)'
         );
     }
-    const children: TerminalInfo[] = [];
-    for (const t of candidates) {
-        const info = await backend.getTerminal({ backendId: t.address, status: 'running' });
-        if (info.ok && info.value.labels?.[CO_AGENT_LABELS.PARENT] === selfAddr) {
-            children.push(info.value);
-        }
-    }
+    const store = await getInboxStore(opts);
+    const childKeys = new Set(
+        (await store.listAgents())
+            .filter(({ meta }) => meta.parent === selfAddr)
+            .map(({ key }) => key)
+    );
+    const children = candidates.filter(t => childKeys.has(inboxKeyOf(t.address, t.name)));
     return ok(children);
 }
 
@@ -800,5 +811,5 @@ export async function waitForCoAgent(
 /** Re-export types for convenience */
 export type { CoAgentHandle, CoAgentResult, CoAgentBackend } from './types.js';
 export type { InboxMessage } from './inbox/index.js';
-export { CO_AGENT_LABELS, CO_AGENT_NAME_PREFIX } from './types.js';
+export { CO_AGENT_NAME_PREFIX } from './types.js';
 export { CO_AGENT_DOORBELL } from './inbox/index.js';

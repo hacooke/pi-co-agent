@@ -10,7 +10,7 @@ import {
     messageCoAgentTask,
     closeCoAgentTask,
     listCoAgentTerminals,
-    getCoAgentTerminal,
+    getSelfSpawnRecord,
     waitForCoAgent,
     interruptCoAgent,
     getCoAgentBackend,
@@ -21,7 +21,7 @@ import {
     type MessageCoAgentParams,
     type CloseCoAgentParams,
 } from '../api.js';
-import { CO_AGENT_LABELS, type CoAgentHandle } from '../types.js';
+import { type CoAgentHandle } from '../types.js';
 import { formatInboxMessages } from '../inbox/index.js';
 
 /** Common details shape for all co-agent tools */
@@ -260,22 +260,22 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                     isError: true,
                 };
             }
-            const self = await getCoAgentTerminal(selfAddr);
-            const parentAddr = self.ok ? self.value.labels?.[CO_AGENT_LABELS.PARENT] : undefined;
+            const spawned = await getSelfSpawnRecord();
+            const parentAddr = spawned?.meta.parent;
             if (!parentAddr) {
                 return {
                     content: [
                         {
                             type: 'text',
-                            text: 'No co-agent.parent label on this terminal; parent unknown.',
+                            text: 'Parent unknown: this terminal has no spawn record naming a parent (only children of a herdr-terminal parent can reply).',
                         },
                     ],
                     details: undefined,
                     isError: true,
                 };
             }
-            // Task correlation: this co-agent's terminal name (one task per spawn)
-            const selfTaskId = self.ok ? self.value.name : undefined;
+            // Task correlation: this co-agent's inbox key = its terminal name
+            const selfTaskId = spawned?.key;
             const result = await messageCoAgentTask({
                 backendId: parentAddr,
                 prompt: params.prompt,

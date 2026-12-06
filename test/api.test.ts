@@ -19,6 +19,11 @@ import {
     type SpawnCoAgentParams,
 } from 'pi-co-agent/api.js';
 import { HerdrBackend } from 'pi-co-agent/backends/herdr/index.js';
+import { InboxStore } from 'pi-co-agent/inbox/store.js';
+import { inboxKeyOf } from 'pi-co-agent/api.js';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { CoAgentBackend, CoAgentHandle } from 'pi-co-agent/types.js';
 import type { CommandExecutor } from 'pi-co-agent/backends/command-executor.js';
 
@@ -35,6 +40,8 @@ describe('api', () => {
 
     let captured: string[][];
     let testExecutor: CommandExecutor;
+    let stateDir = '';
+    let store: InboxStore;
     let opts: ApiOpts;
 
     /** Executor routing 'hc <cmd>' calls to canned responses */
@@ -64,7 +71,11 @@ describe('api', () => {
             }
             if (cmd === 'run') {
                 return {
-                    stdout: JSON.stringify({ address: 't-addr', agent: 'w-1' }),
+                    stdout: JSON.stringify({
+                        address: 't-addr',
+                        agent: 'w-1',
+                        name: 'co-agent-test',
+                    }),
                     stderr: '',
                     exitCode: 0,
                 };
@@ -84,12 +95,15 @@ describe('api', () => {
         };
     }
 
-    beforeEach(() => {
+    beforeEach(async () => {
         for (const key of ENV_KEYS) delete process.env[key];
         delete process.env.HC_TERMINAL_ID;
         captured = [];
         testExecutor = herdrExecutor();
         opts = herdrOpts(testExecutor);
+        stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'co-agent-api-'));
+        process.env.PI_CO_AGENT_STATE_DIR = stateDir;
+        store = new InboxStore(stateDir);
     });
 
     afterEach(() => {
@@ -252,22 +266,31 @@ describe('api', () => {
         }
     });
 
-    it('spawnCoAgentTask stamps co-agent labels and parent address', async () => {
+    it('spawnCoAgentTask writes a spawn record naming the parent', async () => {
         process.env.HC_TERMINAL_ID = 't-parent';
-        await spawnCoAgentTask(baseParams, opts);
-
-        const runCmd = captured.find(c => c[1] === 'run');
-        expect(runCmd).toBeDefined();
-        expect(runCmd).toContain('co-agent=1');
-        expect(runCmd).toContain('co-agent.parent=t-parent');
+        const result = await spawnCoAgentTask(baseParams, { ...opts, inboxStore: store });
+        expect(result.ok).toBe(true);
+        if (result.ok && result.value.terminalName) {
+            const meta = await store.getMeta(
+                inboxKeyOf(result.value.backendId, result.value.terminalName)
+            );
+            expect(meta?.parent).toBe('t-parent');
+            expect(meta?.bare).toBeUndefined();
+        }
     });
 
-    it('spawnCoAgentTask omits parent label when not inside a herdr terminal', async () => {
-        await spawnCoAgentTask(baseParams, opts);
-
-        const runCmd = captured.find(c => c[1] === 'run');
-        expect(runCmd).toContain('co-agent=1');
-        expect(runCmd!.some(a => a.startsWith('co-agent.parent='))).toBe(false);
+    it('spawnCoAgentTask marks bareHarness in the spawn record', async () => {
+        const result = await spawnCoAgentTask(
+            { ...baseParams, bareHarness: true },
+            { ...opts, inboxStore: store }
+        );
+        expect(result.ok).toBe(true);
+        if (result.ok && result.value.terminalName) {
+            const meta = await store.getMeta(
+                inboxKeyOf(result.value.backendId, result.value.terminalName)
+            );
+            expect(meta?.bare).toBe(true);
+        }
     });
 
     it('spawnCoAgentTask auto-loads the co-agent extension unless bareHarness', async () => {
@@ -289,7 +312,7 @@ describe('api', () => {
         expect(waitCmd).toEqual(['hc', 'wait', 't-addr', '--timeout', '5']);
     });
 
-    it('listCoAgentTerminals scopes to co-agents via label or name prefix', async () => {
+    it('listCoAgentTerminals scopes to co-agents via name prefix', async () => {
         captured = [];
         const executor: CommandExecutor = async args => {
             captured.push(args);
@@ -298,12 +321,6 @@ describe('api', () => {
                     terminals: [
                         { address: 'a1', name: 'co-agent-x', state: 'live', agent: 'pi' },
                         { address: 'a2', name: 'unrelated', state: 'live' },
-                        {
-                            address: 'a3',
-                            name: 'other-thing',
-                            state: 'live',
-                            labels: { 'co-agent': '1' },
-                        },
                     ],
                 }),
                 stderr: '',
@@ -314,57 +331,38 @@ describe('api', () => {
         const result = await listCoAgentTerminals({ ...herdrOpts(executor), scope: 'co-agents' });
         expect(result.ok).toBe(true);
         if (result.ok) {
-            expect(result.value.map(t => t.address)).toEqual(['a1', 'a3']);
+            expect(result.value.map(t => t.address)).toEqual(['a1']);
         }
     });
 
-    it('listCoAgentTerminals children scope filters by parent label', async () => {
+    it('listCoAgentTerminals children scope filters by spawn record parent', async () => {
         process.env.HC_TERMINAL_ID = 't-parent';
         captured = [];
-        const executor = herdrExecutor({
-            ls: {
+        const executor: CommandExecutor = async args => {
+            captured.push(args);
+            return {
                 stdout: JSON.stringify({
                     terminals: [
                         { address: 'a1', name: 'co-agent-x', state: 'live' },
                         { address: 'a2', name: 'co-agent-y', state: 'live' },
                     ],
                 }),
+                stderr: '',
                 exitCode: 0,
-            },
-        });
-        // hc get: a1 is ours, a2 belongs to someone else
-        const baseExecutor = executor;
-        const executorWithLabels: CommandExecutor = async args => {
-            if (args[1] === 'get') {
-                const address = args[2];
-                const ours = address === 'a1';
-                return {
-                    stdout: JSON.stringify({
-                        address,
-                        state: 'live',
-                        labels: ours
-                            ? { 'co-agent.parent': 't-parent' }
-                            : { 'co-agent.parent': 't-other' },
-                    }),
-                    stderr: '',
-                    exitCode: 0,
-                };
-            }
-            return baseExecutor(args);
+            };
         };
+        await store.setMeta('co-agent-x', { parent: 't-parent' });
+        await store.setMeta('co-agent-y', { parent: 't-other' });
 
         const result = await listCoAgentTerminals({
-            backend: new HerdrBackend({
-                executor: executorWithLabels,
-                defaultTimeoutMs: 300000,
-                defaultEnv: {},
-                defaultCwd: process.cwd(),
-            }),
+            ...herdrOpts(executor),
+            inboxStore: store,
             scope: 'children',
         });
-
         expect(result.ok).toBe(true);
-        if (result.ok) expect(result.value.map(t => t.address)).toEqual(['a1']);
+        if (result.ok) {
+            expect(result.value.map(t => t.address)).toEqual(['a1']);
+        }
     });
 
     it('listCoAgentTerminals children scope errors outside a herdr terminal', async () => {
@@ -422,10 +420,8 @@ describe('api', () => {
                 value: {
                     address: handle.backendId,
                     state: 'live',
-                    labels: {},
                 },
             }),
-            setLabels: async () => ({ ok: true, value: undefined }),
             waitFor: async () => {
                 calls.push('wait');
                 return { ok: true, value: undefined };

@@ -5,7 +5,6 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type {
     CoAgentBackend,
-    CoAgentBackendCapabilities,
     SpawnParams,
     CoAgentHandle,
     BackendContext,
@@ -24,8 +23,6 @@ const HERDR_CORE = 'hc';
 
 export class HerdrBackend implements CoAgentBackend {
     readonly kind: CoAgentBackendKind = 'herdr';
-
-    readonly capabilities: CoAgentBackendCapabilities = { labels: true };
 
     constructor(private readonly context: BackendContext) {}
 
@@ -65,9 +62,6 @@ export class HerdrBackend implements CoAgentBackend {
             nameResult.value,
             ...(space ? ['--label', `herdr.space=${space}`] : []),
             ...(params.directory ? ['--cwd', params.directory] : []),
-            ...Object.entries(params.labels ?? {})
-                .map(([k, v]) => ['--label', `${k}=${v}`])
-                .flat(),
             ...(noParent ? ['--no-parent'] : []),
             ...(noNotify ? ['--no-notify'] : []),
             '--',
@@ -357,19 +351,6 @@ export class HerdrBackend implements CoAgentBackend {
         }
     }
 
-    async setLabels(
-        handle: CoAgentHandle,
-        labels: Record<string, string>
-    ): Promise<CoAgentResult<void>> {
-        const args = Object.entries(labels).map(([k, v]) => `${k}=${v}`);
-        if (args.length === 0) return ok(undefined);
-        const result = await this.executor(['hc', 'label', handle.backendId, ...args]);
-        if (result.exitCode !== 0) {
-            return err(`hc label failed: ${result.stderr || result.stdout}`);
-        }
-        return ok(undefined);
-    }
-
     async waitFor(
         handle: CoAgentHandle,
         opts?: { timeoutMs?: number | undefined; signal?: AbortSignal | undefined }
@@ -399,7 +380,6 @@ export class HerdrBackend implements CoAgentBackend {
             reason: 'reason' in t ? t.reason : undefined,
             agentStatus: t.state === 'live' ? t.status : undefined,
             turn: t.turn,
-            labels: t.labels,
         };
     }
 

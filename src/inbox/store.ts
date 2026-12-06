@@ -8,7 +8,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { InboxMessage, OutgoingInboxMessage } from './types.js';
+import type { AgentMeta, InboxMessage, OutgoingInboxMessage } from './types.js';
 
 /** Delete acked messages older than this */
 const DEFAULT_ACKED_TTL_MS = 24 * 60 * 60 * 1000;
@@ -18,6 +18,7 @@ const DEFAULT_ACKED_MAX_FILES = 200;
 const SEQ_PAD_WIDTH = 12;
 /** Counter file holding the highest issued seq hint per agent */
 const SEQ_FILE = '.seq';
+const META_FILE = 'meta.json';
 
 export interface InboxStoreOptions {
     /** Acked retention window in ms (default 24h) */
@@ -101,6 +102,38 @@ export class InboxStore {
         await fs.mkdir(this.inboxDir(key), { recursive: true });
         await fs.mkdir(this.leasedDir(key), { recursive: true });
         await fs.mkdir(this.ackedDir(key), { recursive: true });
+    }
+
+    /** Write the spawn record for an agent (overwrites) */
+    async setMeta(key: string, meta: AgentMeta): Promise<void> {
+        await fs.mkdir(this.agentDir(key), { recursive: true });
+        await fs.writeFile(path.join(this.agentDir(key), META_FILE), JSON.stringify(meta), 'utf8');
+    }
+
+    /** Read the spawn record for an agent; undefined when absent (not spawned by us) */
+    async getMeta(key: string): Promise<AgentMeta | undefined> {
+        try {
+            const raw = await fs.readFile(path.join(this.agentDir(key), META_FILE), 'utf8');
+            return JSON.parse(raw) as AgentMeta;
+        } catch {
+            return undefined;
+        }
+    }
+
+    /** All agents with a spawn record, with their keys */
+    async listAgents(): Promise<Array<{ key: string; meta: AgentMeta }>> {
+        let entries: string[];
+        try {
+            entries = await fs.readdir(this.rootDir);
+        } catch {
+            return [];
+        }
+        const agents: Array<{ key: string; meta: AgentMeta }> = [];
+        for (const entry of entries) {
+            const meta = await this.getMeta(entry);
+            if (meta) agents.push({ key: entry, meta });
+        }
+        return agents;
     }
 
     /** Highest seq previously issued (hint only; EEXIST retries guard races) */

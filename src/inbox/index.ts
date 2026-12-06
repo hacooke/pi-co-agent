@@ -8,6 +8,7 @@ export { InboxStore, sanitizeInboxKey, type InboxStoreOptions } from './store.js
 export { createInboxStore, resolveStateRoot } from './paths.js';
 export {
     CO_AGENT_DOORBELL,
+    type AgentMeta,
     type InboxMessage,
     type InboxMessageType,
     type OutgoingInboxMessage,

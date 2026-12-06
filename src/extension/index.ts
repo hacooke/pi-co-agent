@@ -23,13 +23,11 @@ import {
     collectMailForInjection,
     ackCoAgentMail,
     pauseActiveWaits,
-    getCoAgentTerminal,
-    getSelfBackendId,
+    getSelfSpawnRecord,
     shouldNudgeQuietRun,
     CO_AGENT_DOORBELL,
     CO_AGENT_NUDGE,
 } from '../index.js';
-import { CO_AGENT_LABELS } from '../types.js';
 
 /** Custom message type used for injected inbox mail */
 const MAIL_CUSTOM_TYPE = 'co-agent-mail';
@@ -58,19 +56,15 @@ export default function (pi: ExtensionAPI) {
         registerCoAgentTools(pi);
         // Spawned children get their receive path (reply + drain) active from
         // turn 1 — no unlock step in the child's critical path. Detection is
-        // the spawn-time MANAGED/PARENT labels; the hc get resolves long before
-        // the child's first model turn (spawn boot takes seconds).
+        // the spawn record written by the parent next to the child's inbox;
+        // resolving it needs no subprocess and completes long before the
+        // child's first model turn.
         try {
-            const selfAddr = getSelfBackendId();
-            if (selfAddr) {
-                const self = await getCoAgentTerminal(selfAddr);
-                if (
-                    self.ok &&
-                    self.value.labels?.[CO_AGENT_LABELS.MANAGED] === '1' &&
-                    !!self.value.labels?.[CO_AGENT_LABELS.PARENT]
-                ) {
-                    activateTools(pi, ['message_co_agent_parent', 'drain_inbox']);
-                }
+            const spawned = await getSelfSpawnRecord();
+            // Only children with a known parent get the reply path; a
+            // parentless spawn (external spawner) has nobody to reply to.
+            if (spawned?.meta.parent) {
+                activateTools(pi, ['message_co_agent_parent', 'drain_inbox']);
             }
         } catch {
             // Degraded: child tools stay locked; direct-send fallback still works
@@ -98,16 +92,10 @@ export default function (pi: ExtensionAPI) {
     /** Spawned co-agent with a known parent? Resolved lazily, cached. */
     async function detectSpawnedCoAgent(): Promise<boolean> {
         if (selfIsSpawnedCoAgent !== undefined) return selfIsSpawnedCoAgent;
-        const selfAddr = getSelfBackendId();
-        if (!selfAddr) {
-            selfIsSpawnedCoAgent = false;
-            return false;
-        }
-        const self = await getCoAgentTerminal(selfAddr);
-        selfIsSpawnedCoAgent =
-            self.ok &&
-            self.value.labels?.[CO_AGENT_LABELS.MANAGED] === '1' &&
-            !!self.value.labels?.[CO_AGENT_LABELS.PARENT];
+        const record = await getSelfSpawnRecord().catch(() => undefined);
+        // A parentless spawn (external spawner) writes a record without a
+        // parent: nobody to nudge reporting towards.
+        selfIsSpawnedCoAgent = record?.meta.parent !== undefined;
         return selfIsSpawnedCoAgent;
     }
 

@@ -35,3 +35,17 @@ export type OutgoingInboxMessage = Pick<InboxMessage, 'from' | 'type' | 'body'> 
 
 /** One-line doorbell ping sent through the typed plane to wake an idle receiver */
 export const CO_AGENT_DOORBELL = '[co-agent-mail]';
+
+/**
+ * Spawn record for a co-agent: written by the spawning parent next to the
+ * child's inbox at spawn time. Replaces backend-specific labels as the
+ * machine-local source of spawn-time facts (who spawned me, can I drain).
+ */
+export interface AgentMeta {
+    /** Backend ID of the spawning terminal, when this process has one */
+    parent?: string | undefined;
+    /** True when spawned without the co-agent extension (direct-injection only) */
+    bare?: boolean | undefined;
+    /** Epoch ms of the spawn */
+    spawnedAt?: number | undefined;
+}

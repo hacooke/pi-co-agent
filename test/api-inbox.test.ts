@@ -56,8 +56,13 @@ describe('api inbox delivery', () => {
                 return { stdout: JSON.stringify({ terminals: [] }), stderr: '', exitCode: 0 };
             }
             if (cmd === 'run') {
+                const nameIdx = args.indexOf('--name');
                 return {
-                    stdout: JSON.stringify({ address: 't-addr', agent: 'w-1' }),
+                    stdout: JSON.stringify({
+                        address: 't-addr',
+                        agent: 'w-1',
+                        ...(nameIdx !== -1 ? { name: args[nameIdx + 1] } : {}),
+                    }),
                     stderr: '',
                     exitCode: 0,
                 };
@@ -139,7 +144,7 @@ describe('api inbox delivery', () => {
         expect(promptArg).toContain('You are a co-agent.');
         expect(promptArg).toContain("type 'report'");
         expect(promptArg.endsWith('Do the task')).toBe(true);
-        expect(runCmd!.some(a => a.startsWith('co-agent.parent=t-parent'))).toBe(true);
+        expect((await store.getMeta('co-agent-dev'))?.parent).toBe('t-parent');
 
         // No task label minted: correlation id = terminal name
         expect(runCmd!.some(a => a.startsWith('co-agent.task='))).toBe(false);
@@ -165,13 +170,17 @@ describe('api inbox delivery', () => {
         expect(runCmd!.at(-1)).toBe('Do the task');
     });
 
-    it('bare target (co-agent.bare label): falls back to direct injection', async () => {
+    it('bare target (per spawn record): falls back to direct injection', async () => {
         opts = {
             ...opts,
             backend: new HerdrBackend({
-                executor: herdrExecutor({ name: 'co-agent-dev', labels: { 'co-agent.bare': '1' } }),
+                executor: herdrExecutor({ name: 'co-agent-dev' }),
             }),
         };
+        // Bare branch requires the target to HAVE an inbox but carry a bare
+        // spawn record — otherwise it is just the no-inbox fallback.
+        await store.ensureInbox('co-agent-dev');
+        await store.setMeta('co-agent-dev', { bare: true });
 
         const result = await messageCoAgentTask({ backendId: 't-addr', prompt: 'hello' }, opts);
 
