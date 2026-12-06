@@ -15,6 +15,7 @@ import type {
 } from '../../types.js';
 import { err, ok } from '../../result.js';
 import type { HcLsResult, HcTerminal } from './types.js';
+import type { TerminalInfo } from '../../types.js';
 import { incrementName, kebabToSentence } from '../../utils.js';
 
 const HERDR_CORE = 'hc';
@@ -249,11 +250,11 @@ export class HerdrBackend implements CoAgentBackend {
     }
 
     async getIdentity(handle: CoAgentHandle): Promise<CoAgentResult<CoAgentHandle>> {
-        const listResult = await this.listTerminals();
+        const listResult = await this.listTerminalsInternal();
         if (!listResult.ok) {
             return listResult;
         }
-        const terminal = listResult.value.find((t: HcTerminal) => t.address === handle.backendId);
+        const terminal = listResult.value.find(t => t.address === handle.backendId);
         if (!terminal) {
             return ok({ ...handle, status: 'not_found' });
         }
@@ -297,7 +298,7 @@ export class HerdrBackend implements CoAgentBackend {
             .replace(/[^a-z0-9._-]/g, '')
             .substring(0, 32);
 
-        const listResult = await this.listTerminals();
+        const listResult = await this.listTerminalsInternal();
         if (!listResult.ok) {
             return listResult;
         }
@@ -313,7 +314,7 @@ export class HerdrBackend implements CoAgentBackend {
         return name;
     }
 
-    private async listTerminals(): Promise<CoAgentResult<HcTerminal[]>> {
+    private async listTerminalsInternal(): Promise<CoAgentResult<HcTerminal[]>> {
         const cmd = [HERDR_CORE, 'ls', '--all', '--json'];
         const result = await this.executor(cmd);
         if (result.exitCode !== 0) {
@@ -321,6 +322,24 @@ export class HerdrBackend implements CoAgentBackend {
         }
         const parsed = JSON.parse(result.stdout) as HcLsResult;
         return ok(parsed.terminals);
+    }
+
+    async listTerminals(): Promise<CoAgentResult<TerminalInfo[]>> {
+        const result = await this.listTerminalsInternal();
+        if (!result.ok) {
+            return result;
+        }
+        return ok(
+            result.value.map(
+                (t): TerminalInfo => ({
+                    address: t.address,
+                    name: t.name,
+                    state: t.state,
+                    agent: t.agent,
+                    reason: 'reason' in t ? t.reason : undefined,
+                })
+            )
+        );
     }
 
     /** Derive Herdr space ID from working directory by matching space.folder */

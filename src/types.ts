@@ -95,6 +95,15 @@ export interface CoAgentHandle {
     status: 'running' | 'finished' | 'killed' | 'unknown' | 'not_found';
 }
 
+/** Terminal info from backend list command */
+export interface TerminalInfo {
+    address: string;
+    name?: string | undefined;
+    state: 'live' | 'finished' | string;
+    agent?: string | undefined;
+    reason?: string | undefined;
+}
+
 /**
  * Backend interface.
  * Constructed with BackendContext (infrastructure), methods take only runtime params.
@@ -111,8 +120,6 @@ export interface CoAgentBackend {
     getIdentity(handle: CoAgentHandle): Promise<CoAgentResult<CoAgentHandle>>;
     /** Cancel/kill the co-agent */
     cancel(handle: CoAgentHandle): Promise<CoAgentResult<void>>;
+    /** List all terminals */
+    listTerminals(): Promise<CoAgentResult<TerminalInfo[]>>;
 }
-
-/** Legacy alias for compatibility */
-export type CoAgentConfig = SpawnParams;
-export type CoAgentIdentity = CoAgentHandle;
