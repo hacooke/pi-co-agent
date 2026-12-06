@@ -221,6 +221,12 @@ export class InboxStore {
                 if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; // racing drain took it
                 throw error;
             }
+            // Anchor the lease TTL to the lease, not to the write: a message
+            // that waited longer than leaseTtlMs in `inbox/` would otherwise be
+            // reclaimed by the very next drain, and a redelivered lease would
+            // be redelivered again on every drain.
+            const leasedAt = new Date();
+            await fs.utimes(target, leasedAt, leasedAt).catch(() => {});
             try {
                 const parsed = JSON.parse(await fs.readFile(target, 'utf8')) as unknown;
                 if (isValidMessage(parsed)) messages.push(parsed);
