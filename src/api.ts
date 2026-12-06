@@ -271,9 +271,9 @@ export async function closeCoAgentTask(
         status: 'running',
     };
 
-    const cancelResult = await backend.cancel(handle);
-    if (!cancelResult.ok) {
-        return cancelResult;
+    const killResult = await backend.kill(handle);
+    if (!killResult.ok) {
+        return killResult;
     }
 
     // Get final identity after cancel
@@ -297,6 +297,17 @@ export async function closeCoAgentTask(
             content,
         },
     };
+}
+
+/**
+ * Interrupt a co-agent (press its stop key) without killing it,
+ * so it can be steered with a follow-up message.
+ */
+export async function interruptCoAgent(
+    backendId: string,
+    opts?: ApiOpts
+): Promise<CoAgentResult<void>> {
+    return resolveBackend(opts).interrupt({ backendId, status: 'running' });
 }
 
 /**

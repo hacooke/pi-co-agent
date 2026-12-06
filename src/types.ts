@@ -127,6 +127,10 @@ export interface TerminalInfo {
     state: 'live' | 'finished' | string;
     agent?: string | undefined;
     reason?: string | undefined;
+    /** Ingested agent working state (e.g. 'working'/'idle'/'done'), when reported */
+    agentStatus?: string | undefined;
+    /** Agent turn count, when reported */
+    turn?: number | undefined;
     /** Metadata labels, only when the backend supports them */
     labels?: Record<string, string> | undefined;
 }
@@ -156,8 +160,10 @@ export interface CoAgentBackend {
         handle: CoAgentHandle,
         opts?: { timeoutMs?: number | undefined }
     ): Promise<CoAgentResult<void>>;
-    /** Cancel/kill the co-agent */
-    cancel(handle: CoAgentHandle): Promise<CoAgentResult<void>>;
+    /** Interrupt a running co-agent (press its stop key); it stays alive for steering */
+    interrupt(handle: CoAgentHandle): Promise<CoAgentResult<void>>;
+    /** Kill the co-agent */
+    kill(handle: CoAgentHandle): Promise<CoAgentResult<void>>;
     /** List all terminals */
     listTerminals(): Promise<CoAgentResult<TerminalInfo[]>>;
 }

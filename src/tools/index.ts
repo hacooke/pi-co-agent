@@ -14,6 +14,7 @@ import {
     getCoAgentStatus,
     setCoAgentStatus,
     waitForCoAgent,
+    interruptCoAgent,
     getCoAgentBackend,
     getSelfBackendId,
     type SpawnCoAgentParams,
@@ -315,6 +316,38 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                 };
             }
             return { content: [{ type: 'text', text: result.value }], details: undefined };
+        },
+    });
+
+    // Tool: interrupt_co_agent
+    pi.registerTool({
+        name: 'interrupt_co_agent',
+        label: 'Interrupt Co-Agent',
+        description:
+            "Press a running co-agent's stop key without killing it. Use to stop runaway work before steering with message_co_agent; for hard termination use close_co_agent instead.",
+        parameters: Type.Object({
+            backendId: Type.String({ description: 'Terminal address of the co-agent' }),
+        }),
+        execute: async (_toolCallId, params) => {
+            const result = await interruptCoAgent(params.backendId);
+            if (!result.ok) {
+                return {
+                    content: [
+                        { type: 'text', text: `Failed to interrupt co-agent: ${result.error}` },
+                    ],
+                    details: undefined,
+                    isError: true,
+                };
+            }
+            return {
+                content: [
+                    {
+                        type: 'text',
+                        text: `Interrupted co-agent ${params.backendId}. It stays alive; send a follow-up with message_co_agent.`,
+                    },
+                ],
+                details: undefined,
+            };
         },
     });
 

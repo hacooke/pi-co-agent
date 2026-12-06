@@ -285,7 +285,21 @@ export class HerdrBackend implements CoAgentBackend {
         return ok({ ...handle, workerId: terminal.agent, status });
     }
 
-    async cancel(handle: CoAgentHandle): Promise<CoAgentResult<void>> {
+    async interrupt(handle: CoAgentHandle): Promise<CoAgentResult<void>> {
+        try {
+            const result = await this.executor([HERDR_CORE, 'interrupt', handle.backendId]);
+            if (result.exitCode !== 0) {
+                return err(
+                    `hc interrupt failed (exit ${result.exitCode}): ${result.stderr || result.stdout}`
+                );
+            }
+            return ok(undefined);
+        } catch (error: any) {
+            return err(`hc interrupt failed: ${error.message}`);
+        }
+    }
+
+    async kill(handle: CoAgentHandle): Promise<CoAgentResult<void>> {
         const cmd = [HERDR_CORE, 'kill', handle.backendId];
         try {
             const result = await this.executor(cmd);
@@ -391,6 +405,8 @@ export class HerdrBackend implements CoAgentBackend {
             state: t.state,
             agent: t.agent,
             reason: 'reason' in t ? t.reason : undefined,
+            agentStatus: t.state === 'live' ? t.status : undefined,
+            turn: t.turn,
             labels: t.labels,
         };
     }

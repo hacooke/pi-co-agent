@@ -12,6 +12,8 @@ import {
     messageCoAgentTask,
     closeCoAgentTask,
     listCoAgentTerminals,
+    getCoAgentTerminal,
+    interruptCoAgent,
     getCoAgentStatus,
     setCoAgentStatus,
     waitForCoAgent,
@@ -407,6 +409,36 @@ describe('api', () => {
         if (!result.ok) expect(result.error).toContain('HC_TERMINAL_ID');
     });
 
+    it('interruptCoAgent presses the stop key without killing', async () => {
+        const result = await interruptCoAgent('t-addr', opts);
+
+        expect(result.ok).toBe(true);
+        const interruptCmd = captured.find(c => c[1] === 'interrupt');
+        expect(interruptCmd).toEqual(['hc', 'interrupt', 't-addr']);
+        expect(captured.some(c => c[1] === 'kill')).toBe(false);
+    });
+
+    it('getCoAgentTerminal reports ingested agent status and turn', async () => {
+        const executor = herdrExecutor({
+            get: {
+                stdout: JSON.stringify({
+                    address: 't-addr',
+                    state: 'live',
+                    status: 'working',
+                    turn: 4,
+                }),
+                exitCode: 0,
+            },
+        });
+        const result = await getCoAgentTerminal('t-addr', herdrOpts(executor));
+
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+            expect(result.value.agentStatus).toBe('working');
+            expect(result.value.turn).toBe(4);
+        }
+    });
+
     it('task functions accept an injected fake backend without init', async () => {
         const calls: string[] = [];
         const fakeBackend: CoAgentBackend = {
@@ -434,8 +466,9 @@ describe('api', () => {
                 calls.push('wait');
                 return { ok: true, value: undefined };
             },
-            cancel: async () => {
-                calls.push('cancel');
+            interrupt: async () => ({ ok: true, value: undefined }),
+            kill: async () => {
+                calls.push('kill');
                 return { ok: true, value: undefined };
             },
             listTerminals: async () => ({ ok: true, value: [] }),
@@ -447,6 +480,6 @@ describe('api', () => {
         await closeCoAgentTask({ backendId: 'x' }, fakeOpts);
         await listCoAgentTerminals(fakeOpts);
 
-        expect(calls).toEqual(['spawn', 'sendPrompt', 'cancel']);
+        expect(calls).toEqual(['spawn', 'sendPrompt', 'kill']);
     });
 });
