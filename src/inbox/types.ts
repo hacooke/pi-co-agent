@@ -33,7 +33,11 @@ export interface InboxMessage {
 export type OutgoingInboxMessage = Pick<InboxMessage, 'from' | 'type' | 'body'> &
     Partial<Pick<InboxMessage, 'taskId' | 'replyTo' | 'fromKey'>>;
 
-/** One-line doorbell ping sent through the typed plane to wake an idle receiver */
+/**
+ * Legacy wake marker. Delivery no longer types this into a terminal: receivers
+ * watch their own inbox directory. Kept so a stray marker (older build, manual
+ * `hc send`) is swallowed rather than shown to the model.
+ */
 export const CO_AGENT_DOORBELL = '[co-agent-mail]';
 
 /**

@@ -80,6 +80,11 @@ export class InboxStore {
         return path.join(this.rootDir, sanitizeInboxKey(key));
     }
 
+    /** Absolute path of an agent's inbox directory (for watchers) */
+    inboxDirFor(key: string): string {
+        return this.inboxDir(key);
+    }
+
     private inboxDir(key: string): string {
         return path.join(this.agentDir(key), 'inbox');
     }

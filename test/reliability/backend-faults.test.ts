@@ -103,30 +103,24 @@ describe('backend command failures', () => {
         await fs.rm(stateDir, { recursive: true, force: true });
     });
 
-    it('surfaces a failed doorbell even though the message was stored', async () => {
-        process.env.HC_TERMINAL_ID = 't-doorbell';
+    it('stores the message without touching the terminal', async () => {
+        process.env.HC_TERMINAL_ID = 't-sender';
         await store.ensureInbox(TARGET_NAME);
 
+        // A failing `hc send` must not matter: the inbox plane never sends.
         const result = await messageCoAgentTask(
             { backendId: TARGET_ADDRESS, prompt: 'hello' },
             optsWith({ send: 3 })
         );
 
-        expect(result.ok).toBe(false);
-        if (!result.ok) {
-            expect(result.error).toContain('doorbell failed');
-            expect(result.error).toContain('terminal is gone');
-        }
-        // The durable half succeeded: the mail is in the inbox and addressed to
-        // the sender, but the doorbell was attempted once and not retried via
-        // direct injection.
+        expect(result.ok).toBe(true);
+        if (result.ok) expect(result.value).toBe('inbox');
         const pending = await store.drain(TARGET_NAME);
         expect(pending).toHaveLength(1);
         expect(pending[0]!.body).toBe('hello');
-        expect(pending[0]!.from).toBe('t-doorbell');
-        expect(pending[0]!.fromKey).toBe('inbox-t-doorbell');
-        const sends = captured.filter(call => call[1] === 'send');
-        expect(sends).toHaveLength(1);
+        expect(pending[0]!.from).toBe('t-sender');
+        expect(pending[0]!.fromKey).toBe('inbox-t-sender');
+        expect(captured.filter(call => call[1] === 'send')).toHaveLength(0);
     });
 
     it('falls back to direct injection when the terminal lookup fails', async () => {

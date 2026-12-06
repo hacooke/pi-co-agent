@@ -18,7 +18,6 @@ import {
     closeCoAgentTask,
     waitForCoAgent,
     pauseActiveWaits,
-    CO_AGENT_DOORBELL,
     type ApiOpts,
 } from 'pi-co-agent/api.js';
 import { InboxStore } from 'pi-co-agent/inbox/index.js';
@@ -93,7 +92,7 @@ describe('api inbox delivery', () => {
         await fs.rm(stateDir, { recursive: true, force: true });
     });
 
-    it('registered target: message goes to inbox + doorbell ping only', async () => {
+    it('registered target: message goes to the inbox with nothing typed into the terminal', async () => {
         await store.ensureInbox('co-agent-dev');
 
         const result = await messageCoAgentTask({ backendId: 't-addr', prompt: 'hello' }, opts);
@@ -107,9 +106,9 @@ describe('api inbox delivery', () => {
         expect(pending[0]!.from).toBe('external');
         expect(pending[0]!.type).toBe('steer');
 
-        const sends = captured.filter(c => c[1] === 'send');
-        expect(sends).toHaveLength(1);
-        expect(sends[0]![3]).toBe(CO_AGENT_DOORBELL);
+        // Delivery is store-only: the receiver watches its own inbox, so no
+        // typed wake-up reaches its terminal (or the user's input box).
+        expect(captured.filter(c => c[1] === 'send')).toHaveLength(0);
     });
 
     it('report messages carry type + taskId as data', async () => {

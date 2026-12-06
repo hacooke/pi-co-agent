@@ -25,7 +25,6 @@ import {
 } from './types.js';
 import type { AgentMeta, InboxMessageType } from './inbox/index.js';
 import {
-    CO_AGENT_DOORBELL,
     createInboxStore,
     formatInboxMessages,
     InboxStore,
@@ -257,7 +256,7 @@ export async function resolveSelfInboxKey(opts?: ApiOpts): Promise<string | unde
  * the injection is committed; unacked leases expire (leaseTtlMs) and
  * redeliver. Returns undefined when there is nothing to inject: not in a
  * backend terminal, no registered inbox, or inbox empty. This is the single
- * decision point shared by the doorbell and turn-end injection hooks (tested
+ * decision point shared by the wake-up and turn-end injection hooks (tested
  * at the API level; the extension hooks stay thin wiring).
  */
 export async function collectMailForInjection(
@@ -573,8 +572,8 @@ export async function spawnCoAgentTask(
  * Send a message to a co-agent.
  *
  * Durable plane by default: writes a sequenced message to the target's inbox
- * (keyed by terminal name) and rings the doorbell (one-line typed-plane ping).
- * The target's extension drains the inbox at turn end or on the doorbell.
+ * (keyed by terminal name). The target's extension wakes itself on the file
+ * event (fs.watch) or drains at turn end, so nothing is typed into its terminal.
  *
  * Falls back to legacy direct injection (sendPrompt with envelope) when the
  * target has no inbox: not found, bare harness (per its spawn record), never
@@ -617,14 +616,8 @@ export async function messageCoAgentTask(
             ...(fromKey ? { fromKey } : {}),
         };
         await store.send(inboxKey, outgoing);
-        // Unconditional doorbell: idempotent ping, intercepted by the target's
-        // input handler. Never raced past regardless of the target's state.
-        const doorbell = await backend.sendPrompt(handle, CO_AGENT_DOORBELL);
-        if (!doorbell.ok) {
-            return err(
-                `Message stored in ${inboxKey}'s inbox but doorbell failed (agent may not wake until its next turn ends): ${doorbell.error}`
-            );
-        }
+        // No typed ping: the receiver watches its own inbox directory and wakes
+        // itself when the file lands. Nothing is typed into its terminal.
         return ok('inbox');
     }
 

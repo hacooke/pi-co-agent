@@ -12,6 +12,8 @@ import {
     listCoAgentTerminals,
     getSelfSpawnRecord,
     getSessionStartedAt,
+    collectMailForInjection,
+    ackCoAgentMail,
     waitForCoAgent,
     interruptCoAgent,
     getCoAgentBackend,
@@ -148,7 +150,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         name: 'message_co_agent',
         label: 'Message Co-Agent',
         description:
-            "Send a message/prompt to a co-agent. Delivered durably to the co-agent's inbox (survives restarts) with a doorbell ping; falls back to direct injection when the target has no inbox.",
+            "Send a message/prompt to a co-agent. Delivered durably to the co-agent's inbox (survives restarts); the target wakes itself when the message lands. Falls back to direct injection when the target has no inbox.",
         defaultActive: false,
         parameters: Type.Object({
             backendId: Type.String({ description: 'Terminal address of the co-agent' }),
@@ -352,7 +354,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         name: 'wait_co_agent',
         label: 'Wait For Co-Agent',
         description:
-            "Block until a co-agent's program stops working (idle or finished). Use instead of polling, sleeping, or reading the terminal. The co-agent's final report arrives as a message afterwards. User input pauses the wait: if your human steers mid-wait, the call returns a state snapshot immediately.",
+            "Block until a co-agent's program stops working (idle or finished). Use instead of polling, sleeping, or reading the terminal. Any mail waiting when the wait returns is included in the result (from any co-agent, not only the one waited on). User input pauses the wait: if your human steers mid-wait, the call returns a state snapshot immediately.",
         defaultActive: false,
         parameters: Type.Object({
             backendId: Type.String({ description: 'Terminal address of the co-agent' }),
@@ -390,8 +392,26 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                 .filter(Boolean)
                 .join(' ');
             if (stateBits) parts.push(`Snapshot: ${stateBits}`);
+            // Deliver any mail that is already waiting in the same result. A
+            // child often reports the instant it stops working, so without this
+            // the parent sees "child finished, no report" and reads the terminal
+            // instead of its inbox. This drains the whole inbox, not just mail
+            // from the waited-on child: the tool result is delivery.
+            let mail = '';
+            try {
+                const startedAt = getSessionStartedAt();
+                const collected = await collectMailForInjection(
+                    startedAt !== undefined ? { sessionStartedAt: startedAt } : undefined
+                );
+                if (collected) {
+                    mail = `\n\n${collected.mail}`;
+                    await ackCoAgentMail(collected.messageIds);
+                }
+            } catch {
+                // Mail still arrives through the watch or the settle hook
+            }
             return {
-                content: [{ type: 'text', text: parts.join(' ') }],
+                content: [{ type: 'text', text: parts.join(' ') + mail }],
                 details: undefined,
             };
         },
