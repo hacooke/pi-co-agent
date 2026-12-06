@@ -245,13 +245,17 @@ export async function resolveSelfInboxKey(opts?: ApiOpts): Promise<string | unde
 }
 
 /**
- * Collect this session's pending mail as one formatted block for injection.
- * Returns undefined when there is nothing to inject: not in a backend
- * terminal, no registered inbox, or inbox empty. This is the single decision
- * point shared by the doorbell and turn-end injection hooks (tested at the
- * API level; the extension hooks stay thin wiring).
+ * Collect this session's pending mail for injection. Returns the formatted
+ * block plus the message ids — the caller MUST call `ack` (via the store) once
+ * the injection is committed; unacked leases expire (leaseTtlMs) and
+ * redeliver. Returns undefined when there is nothing to inject: not in a
+ * backend terminal, no registered inbox, or inbox empty. This is the single
+ * decision point shared by the doorbell and turn-end injection hooks (tested
+ * at the API level; the extension hooks stay thin wiring).
  */
-export async function collectMailForInjection(opts?: ApiOpts): Promise<string | undefined> {
+export async function collectMailForInjection(
+    opts?: ApiOpts
+): Promise<{ mail: string; messageIds: string[] } | undefined> {
     const key = await resolveSelfInboxKey(opts);
     if (!key) return undefined;
     let store: InboxStore;
@@ -263,7 +267,19 @@ export async function collectMailForInjection(opts?: ApiOpts): Promise<string | 
     if (!(await store.hasInbox(key))) return undefined;
     const messages = await store.drain(key);
     if (messages.length === 0) return undefined;
-    return formatInboxMessages(messages);
+    return {
+        mail: formatInboxMessages(messages),
+        messageIds: messages.map(m => m.id),
+    };
+}
+
+/** Acknowledge collected messages after their injection is committed */
+export async function ackCoAgentMail(messageIds: string[], opts?: ApiOpts): Promise<void> {
+    if (messageIds.length === 0) return;
+    const key = await resolveSelfInboxKey(opts);
+    if (!key) return;
+    const store = await getInboxStore(opts);
+    await store.ack(key, messageIds);
 }
 
 /**
@@ -283,9 +299,11 @@ export async function registerCoAgentSelf(opts?: ApiOpts): Promise<CoAgentResult
 }
 
 /**
- * Drain this terminal's inbox (consume all pending messages, in seq order).
- * Errors when this process is not in a backend terminal or has no registered
- * inbox (register_co_agent / spawning a co-agent creates one).
+ * Drain this terminal's inbox (consume all pending messages, in seq order)
+ * and acknowledge them immediately — the tool result IS the delivery, so no
+ * lease wait is needed. Errors when this process is not in a backend terminal
+ * or has no registered inbox (register_co_agent / spawning a co-agent creates
+ * one).
  */
 export async function drainCoAgentInbox(opts?: ApiOpts): Promise<CoAgentResult<InboxMessage[]>> {
     const key = await resolveSelfInboxKey(opts);
@@ -298,7 +316,12 @@ export async function drainCoAgentInbox(opts?: ApiOpts): Promise<CoAgentResult<I
             'No inbox registered for this terminal. Run register_co_agent (or spawn a co-agent) to receive mail.'
         );
     }
-    return ok(await store.drain(key));
+    const messages = await store.drain(key);
+    await store.ack(
+        key,
+        messages.map(m => m.id)
+    );
+    return ok(messages);
 }
 
 /** Remove an agent's entire inbox state (used when closing a co-agent) */

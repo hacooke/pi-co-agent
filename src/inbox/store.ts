@@ -24,7 +24,13 @@ export interface InboxStoreOptions {
     ackedTtlMs?: number;
     /** Max acked files retained per agent (default 200) */
     ackedMaxFiles?: number;
+    /** Lease expiry for drained-but-unacked messages (default ~10 min, must
+     * exceed normal turn duration). Expired leases redeliver on the next drain. */
+    leaseTtlMs?: number;
 }
+
+/** Default lease TTL: drained-but-unacked messages redeliver after this */
+const DEFAULT_LEASE_TTL_MS = 10 * 60 * 1000;
 
 /** Validate a parsed message well enough to hand to a consumer */
 function isValidMessage(value: unknown): value is InboxMessage {
@@ -68,6 +74,10 @@ export class InboxStore {
         return path.join(this.agentDir(key), 'acked');
     }
 
+    private leasedDir(key: string): string {
+        return path.join(this.agentDir(key), 'leased');
+    }
+
     private seqFilePath(key: string): string {
         return path.join(this.agentDir(key), SEQ_FILE);
     }
@@ -86,9 +96,10 @@ export class InboxStore {
         }
     }
 
-    /** Create the inbox/acked directories for an agent (idempotent) */
+    /** Create the inbox/leased/acked directories for an agent (idempotent) */
     async ensureInbox(key: string): Promise<void> {
         await fs.mkdir(this.inboxDir(key), { recursive: true });
+        await fs.mkdir(this.leasedDir(key), { recursive: true });
         await fs.mkdir(this.ackedDir(key), { recursive: true });
     }
 
@@ -146,11 +157,16 @@ export class InboxStore {
     }
 
     /**
-     * Consume all pending messages: rename each file into acked/ first (atomic
-     * take: concurrent drains never double-deliver), then parse from acked.
-     * Malformed files stay in acked but are skipped. Returns in seq order.
+     * Take all pending messages (lease them): rename each from `inbox/` into
+     * `leased/` first (atomic take: concurrent drains never double-take), then
+     * parse from the leased location. Returns messages in seq order; the caller
+     * must `ack()` once they are committed to the session — unacked leases
+     * expire (after leaseTtlMs) and are redelivered by a later drain.
+     * Malformed files are leased aside but skipped. Expired leases are
+     * reclaimed (back to `inbox/`) at the start of every drain.
      */
     async drain(key: string): Promise<InboxMessage[]> {
+        await this.reclaimExpiredLeases(key);
         const dir = this.inboxDir(key);
         let all: string[];
         try {
@@ -160,12 +176,12 @@ export class InboxStore {
             throw error;
         }
         const files = all.filter(f => f.endsWith('.json')).sort();
-        const ackedDir = this.ackedDir(key);
-        await fs.mkdir(ackedDir, { recursive: true });
+        const leasedDir = this.leasedDir(key);
+        await fs.mkdir(leasedDir, { recursive: true });
         const messages: InboxMessage[] = [];
         for (const file of files) {
             const source = path.join(dir, file);
-            const target = path.join(ackedDir, file);
+            const target = path.join(leasedDir, file);
             try {
                 await fs.rename(source, target);
             } catch (error: unknown) {
@@ -176,12 +192,62 @@ export class InboxStore {
                 const parsed = JSON.parse(await fs.readFile(target, 'utf8')) as unknown;
                 if (isValidMessage(parsed)) messages.push(parsed);
             } catch {
-                // Malformed: consumed but not delivered
+                // Malformed: leased aside but not delivered
             }
         }
         await this.gcStaleClaims(dir);
         await this.gcAcked(key);
         return messages;
+    }
+
+    /**
+     * Acknowledge drained messages: `leased/` → `acked/`. Match by id suffix
+     * (filename is `<seq>-<id>.json`), so no re-parse is needed. Call once the
+     * messages are committed to the session; until then they redeliver after
+     * the lease TTL.
+     */
+    async ack(key: string, messageIds: string[]): Promise<void> {
+        if (messageIds.length === 0) return;
+        const leasedDir = this.leasedDir(key);
+        let files: string[];
+        try {
+            files = await fs.readdir(leasedDir);
+        } catch {
+            return;
+        }
+        const ackedDir = this.ackedDir(key);
+        await fs.mkdir(ackedDir, { recursive: true });
+        const idSuffixes = new Set(messageIds.map(id => `-${id}.json`));
+        for (const file of files) {
+            if (!idSuffixes.has(file.slice(file.indexOf('-')))) continue;
+            await fs.rename(path.join(leasedDir, file), path.join(ackedDir, file)).catch(() => {});
+        }
+    }
+
+    /** Move expired leases back to `inbox/` for redelivery (crashed consumer) */
+    private async reclaimExpiredLeases(key: string): Promise<void> {
+        const leasedDir = this.leasedDir(key);
+        let files: string[];
+        try {
+            files = await fs.readdir(leasedDir);
+        } catch {
+            return;
+        }
+        const ttlMs = this.options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+        const nowMs = Date.now();
+        for (const file of files) {
+            if (!file.endsWith('.json')) continue;
+            try {
+                const stat = await fs.stat(path.join(leasedDir, file));
+                if (nowMs - stat.mtimeMs > ttlMs) {
+                    await fs
+                        .rename(path.join(leasedDir, file), path.join(this.inboxDir(key), file))
+                        .catch(() => {});
+                }
+            } catch {
+                // Raced with ack or another drain
+            }
+        }
     }
 
     /** Number of pending (undrained) messages */
@@ -194,7 +260,7 @@ export class InboxStore {
         }
     }
 
-    /** Remove an agent's entire inbox state (pending + acked + counter) */
+    /** Remove an agent's entire inbox state (pending + leased + acked + counter) */
     async purge(key: string): Promise<void> {
         await fs.rm(this.agentDir(key), { recursive: true, force: true });
     }

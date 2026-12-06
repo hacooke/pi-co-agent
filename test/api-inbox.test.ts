@@ -13,6 +13,7 @@ import {
     registerCoAgentSelf,
     drainCoAgentInbox,
     collectMailForInjection,
+    ackCoAgentMail,
     spawnCoAgentTask,
     closeCoAgentTask,
     CO_AGENT_DOORBELL,
@@ -254,7 +255,7 @@ describe('api inbox delivery', () => {
         expect(sends[0]![2]).toBe('machine/t-remote');
     });
 
-    it('collectMailForInjection: none without inbox, formatted block with mail', async () => {
+    it('collectMailForInjection: none without inbox, lease + ack lifecycle', async () => {
         process.env.HC_TERMINAL_ID = 'self-addr';
         opts = {
             backend: new HerdrBackend({ executor: herdrExecutor({ name: 'co-agent-me' }) }),
@@ -268,11 +269,25 @@ describe('api inbox delivery', () => {
         expect(await collectMailForInjection(opts)).toBeUndefined(); // registered but empty
 
         await store.send('co-agent-me', { from: 'p', type: 'report', body: 'all done' });
-        const mail = await collectMailForInjection(opts);
-        expect(mail).toContain('[co-agent-mail #1 report from=p]');
-        expect(mail).toContain('all done');
+        const collected = await collectMailForInjection(opts);
+        expect(collected?.mail).toContain('[co-agent-mail #1 report from=p]');
+        expect(collected?.mail).toContain('all done');
+        expect(collected?.messageIds).toHaveLength(1);
 
-        // Consumed: second call injects nothing
+        // Leased in flight: re-collect sees nothing until the lease expires
+        expect(await collectMailForInjection(opts)).toBeUndefined();
+
+        // Expire the lease (crashed consumer) → next collection redelivers
+        const leasedDir = path.join(stateDir, 'co-agent-me', 'leased');
+        const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+        for (const file of await fs.readdir(leasedDir)) {
+            await fs.utimes(path.join(leasedDir, file), old, old);
+        }
+        const redelivered = await collectMailForInjection(opts);
+        expect(redelivered?.mail).toContain('all done');
+
+        // Ack (as the extension does after injection commits) → consumed
+        await ackCoAgentMail(redelivered!.messageIds, opts);
         expect(await collectMailForInjection(opts)).toBeUndefined();
     });
 

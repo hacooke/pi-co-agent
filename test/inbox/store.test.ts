@@ -47,7 +47,7 @@ describe('InboxStore', () => {
         expect(await store.hasInbox('agent-b')).toBe(true);
     });
 
-    it('drain returns messages in seq order and consumes them', async () => {
+    it('drain leases messages; ack moves them to acked; unacked leases redeliver', async () => {
         await send('agent-c', 'first');
         await send('agent-c', 'second');
         await send('agent-c', 'third');
@@ -56,10 +56,31 @@ describe('InboxStore', () => {
         expect(drained.map(m => m.body)).toEqual(['first', 'second', 'third']);
         expect(drained.map(m => m.seq)).toEqual([1, 2, 3]);
 
+        // Leased, not acked: still pending until ack
         expect(await store.pendingCount('agent-c')).toBe(0);
-        const acked = await fs.readdir(path.join(rootDir, 'agent-c', 'acked'));
-        expect(acked).toHaveLength(3);
+        const leased = await fs.readdir(path.join(rootDir, 'agent-c', 'leased'));
+        expect(leased).toHaveLength(3);
+
+        // Ack one: only that one moves to acked
+        await store.ack('agent-c', [drained[0]!.id]);
+        expect((await fs.readdir(path.join(rootDir, 'agent-c', 'acked'))).length).toBe(1);
+        expect((await fs.readdir(path.join(rootDir, 'agent-c', 'leased'))).length).toBe(2);
+
+        // Unacked leases redeliver on the next drain (TTL backdated via utimes)
+        const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+        for (const file of await fs.readdir(path.join(rootDir, 'agent-c', 'leased'))) {
+            await fs.utimes(path.join(rootDir, 'agent-c', 'leased', file), old, old);
+        }
+        const redelivered = await store.drain('agent-c');
+        expect(redelivered.map(m => m.body).sort()).toEqual(['second', 'third']);
+
+        // Ack everything: drained batch is fully consumed
+        await store.ack(
+            'agent-c',
+            redelivered.map(m => m.id)
+        );
         expect(await store.drain('agent-c')).toEqual([]);
+        expect((await fs.readdir(path.join(rootDir, 'agent-c', 'acked'))).length).toBe(3);
     });
 
     it('concurrent sends never collide on seq (O_EXCL retry)', async () => {
@@ -70,7 +91,7 @@ describe('InboxStore', () => {
         expect(new Set(drained.map(m => m.body)).size).toBe(20);
     });
 
-    it('concurrent drains never double-deliver', async () => {
+    it('concurrent drains never double-take', async () => {
         await send('agent-e', 'only');
         const [first, second] = await Promise.all([store.drain('agent-e'), store.drain('agent-e')]);
         const delivered = [...first, ...second];
@@ -85,13 +106,17 @@ describe('InboxStore', () => {
         );
         const drained = await store.drain('agent-f');
         expect(drained.map(m => m.body)).toEqual(['valid']);
-        const acked = await fs.readdir(path.join(rootDir, 'agent-f', 'acked'));
-        expect(acked).toContain('broken.json');
+        const leased = await fs.readdir(path.join(rootDir, 'agent-f', 'leased'));
+        expect(leased).toContain('broken.json');
     });
 
     it('purge removes all inbox state for an agent', async () => {
         await send('agent-g', 'pending');
-        await store.drain('agent-g');
+        const batch = await store.drain('agent-g');
+        await store.ack(
+            'agent-g',
+            batch.map(m => m.id)
+        );
         await store.purge('agent-g');
         expect(await store.hasInbox('agent-g')).toBe(false);
         try {
@@ -105,7 +130,11 @@ describe('InboxStore', () => {
     it('acked GC drops stale files beyond the TTL', async () => {
         const ttlStore = new InboxStore(rootDir, { ackedTtlMs: 60_000, ackedMaxFiles: 100 });
         await ttlStore.send('agent-h', { from: 'p', type: 'steer', body: 'one' });
-        await ttlStore.drain('agent-h');
+        const batch1 = await ttlStore.drain('agent-h');
+        await ttlStore.ack(
+            'agent-h',
+            batch1.map(m => m.id)
+        );
         // Backdate the acked file so it is stale on the next GC
         const ackedDir = path.join(rootDir, 'agent-h', 'acked');
         const ackedFiles = await fs.readdir(ackedDir);
@@ -114,7 +143,11 @@ describe('InboxStore', () => {
         await fs.utimes(path.join(ackedDir, ackedFiles[0]!), old, old);
 
         await ttlStore.send('agent-h', { from: 'p', type: 'steer', body: 'two' });
-        await ttlStore.drain('agent-h');
+        const batch2 = await ttlStore.drain('agent-h');
+        await ttlStore.ack(
+            'agent-h',
+            batch2.map(m => m.id)
+        );
         const acked = await fs.readdir(ackedDir);
         expect(acked).toHaveLength(1); // stale 'one' gone, fresh 'two' kept
     });

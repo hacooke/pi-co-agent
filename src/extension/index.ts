@@ -20,6 +20,7 @@ import {
     initCoAgentApi,
     registerCoAgentTools,
     collectMailForInjection,
+    ackCoAgentMail,
     getCoAgentTerminal,
     getSelfBackendId,
     shouldNudgeQuietRun,
@@ -82,12 +83,12 @@ export default function (pi: ExtensionAPI) {
     // drained and injected instead. Unconditional doorbells make this race-free.
     pi.on('input', async event => {
         if (event.text.trim() !== CO_AGENT_DOORBELL) return;
-        const mail = await collectMailForInjection();
-        if (!mail) return { action: 'handled' };
+        const collected = await collectMailForInjection();
+        if (!collected) return { action: 'handled' };
         pi.sendMessage(
             {
                 customType: MAIL_CUSTOM_TYPE,
-                content: mail,
+                content: collected.mail,
                 display: true,
             },
             {
@@ -95,6 +96,7 @@ export default function (pi: ExtensionAPI) {
                 triggerTurn: true,
             }
         );
+        await ackCoAgentMail(collected.messageIds);
         return { action: 'handled' };
     });
 
@@ -106,24 +108,24 @@ export default function (pi: ExtensionAPI) {
     // reminder only works if the model gets a chance to act on it. Bounded to
     // MAX_QUIET_RUN_NUDGES per communication streak.
     pi.on('agent_before_settle', async () => {
-        const mail = await collectMailForInjection();
+        const collected = await collectMailForInjection();
         const entries: {
             type: 'custom_message';
             customType: string;
             content: string;
             display: boolean;
         }[] = [];
-        if (mail) {
+        if (collected) {
             entries.push({
                 type: 'custom_message',
                 customType: MAIL_CUSTOM_TYPE,
-                content: mail,
+                content: collected.mail,
                 display: true,
             });
         }
         const isSpawnedCoAgent = await detectSpawnedCoAgent();
         const nudged = shouldNudgeQuietRun({
-            mailInjected: !!mail,
+            mailInjected: !!collected,
             coAgentToolUsedSinceLastSettle,
             quietRunNudgesSent,
             isSpawnedCoAgent,
@@ -143,6 +145,14 @@ export default function (pi: ExtensionAPI) {
         // after the first successful communication.
         coAgentToolUsedSinceLastSettle = false;
         if (entries.length === 0) return;
+        // Ack after the entries are built. This minimizes — but does not
+        // eliminate — the crash window: a crash after ack but before pi commits
+        // the returned entries still loses that mail (pi has no post-commit
+        // hook). The alternative — never acking — risks infinite redelivery
+        // loops, so this residual window is accepted and documented in
+        // backlog/010. A crash before this point leaves the lease to expire
+        // and redeliver.
+        if (collected) await ackCoAgentMail(collected.messageIds);
         return { entries, continue: true };
     });
 }
