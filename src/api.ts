@@ -190,13 +190,14 @@ export async function getInboxStore(opts?: ApiOpts): Promise<InboxStore> {
  * 1. co-agent-prefixed terminal name (spawned agents)
  * 2. otherwise `inbox-<address>` (unnamed/named user terminals)
  *
- * Naming assumption: herdr uniquifies colliding spawn names with numeric
+ * Naming assumption: backends may uniquify colliding spawn names with numeric
  * suffixes (`co-agent-dev-2`), so a relaunched logical agent may land on a
  * different key while old mail lingers under the previous one. Normal flow
  * covers this: close_co_agent purges the closed key, and mail sent to a
- * not-yet-restarted name is rare. Remote terminals (addressed `machine/t7` in
- * herdr) must never use the inbox plane — the state root is machine-local
- * (see paths.ts); messageCoAgentTask routes them to direct injection.
+ * not-yet-restarted name is rare. Remote terminals (backend-specific remote
+ * addressing, e.g. `machine/t7`) must never use the inbox plane — the state
+ * root is machine-local (see paths.ts); messageCoAgentTask routes them to
+ * direct injection.
  */
 export function inboxKeyOf(terminalAddress: string, terminalName?: string): string {
     if (terminalName?.startsWith(CO_AGENT_NAME_PREFIX)) {
@@ -207,25 +208,25 @@ export function inboxKeyOf(terminalAddress: string, terminalName?: string): stri
 
 /**
  * Whether a backend address refers to a terminal on another machine.
- * herdr addresses remote terminals as `machine/t7`; the inbox state root is
- * machine-local, so a remote target can never drain our store — such targets
- * always take the direct-injection plane. Update per backend if remote
- * addressing changes.
+ * The inbox state root is machine-local, so a remote target can never drain
+ * our store — such targets always take the direct-injection plane.
+ * Address-format assumption: remote terminals are `machine/terminal`
+ * (herdr); update here if a backend addresses remote terminals differently.
  */
 export function isRemoteTarget(backendId: string): boolean {
     return backendId.includes('/');
 }
 
-/** Resolved-and-cached inbox key of this process's terminal (one hc get max) */
+/** Resolved-and-cached inbox key of this process's terminal (max one backend call) */
 let selfInboxKeyCache: { address: string; key: string } | undefined;
 
 /**
- * Inbox key of this process's terminal, resolved lazily (one `hc get` per
- * process/address) and cached. Undefined when not running inside a backend
- * terminal.
+ * Inbox key of this process's terminal, resolved lazily (one backend
+ * getTerminal call per process/address) and cached. Undefined when not
+ * running inside a backend terminal.
  */
 export async function resolveSelfInboxKey(opts?: ApiOpts): Promise<string | undefined> {
-    const selfAddr = getSelfBackendId();
+    const selfAddr = getSelfBackendId(opts);
     if (!selfAddr) return undefined;
     if (selfInboxKeyCache?.address === selfAddr) return selfInboxKeyCache.key;
     const info = await resolveBackend(opts).getTerminal({ backendId: selfAddr, status: 'running' });
@@ -289,12 +290,14 @@ export async function ackCoAgentMail(messageIds: string[], opts?: ApiOpts): Prom
  * Register this terminal to receive inbox mail: creates the inbox directories
  * and returns the key. Spawned co-agents get their inbox from the spawning
  * parent (see spawnCoAgentTask); standalone agents opt in with this.
- * Requires running inside a herdr terminal.
+ * Requires a terminal identity from the backend.
  */
 export async function registerCoAgentSelf(opts?: ApiOpts): Promise<CoAgentResult<{ key: string }>> {
     const key = await resolveSelfInboxKey(opts);
     if (!key) {
-        return err('register_co_agent requires running inside a herdr terminal (HC_TERMINAL_ID)');
+        return err(
+            'register_co_agent requires this process to run inside a backend terminal (no terminal identity available)'
+        );
     }
     const store = await getInboxStore(opts);
     await store.ensureInbox(key);
@@ -327,7 +330,9 @@ export async function getSelfSpawnRecord(
 export async function drainCoAgentInbox(opts?: ApiOpts): Promise<CoAgentResult<InboxMessage[]>> {
     const key = await resolveSelfInboxKey(opts);
     if (!key) {
-        return err('Not running inside a backend terminal (HC_TERMINAL_ID); no inbox to drain.');
+        return err(
+            'Not running inside a backend terminal (no terminal identity available); no inbox to drain.'
+        );
     }
     const store = await getInboxStore(opts);
     if (!(await store.hasInbox(key))) {
@@ -391,9 +396,13 @@ function resolveBackend(opts?: ApiOpts): CoAgentBackend {
     return opts?.backend ?? getCoAgentBackend();
 }
 
-/** Backend ID of the terminal this process runs in, when running inside herdr */
-export function getSelfBackendId(): string | undefined {
-    return process.env.HC_TERMINAL_ID || undefined;
+/**
+ * Backend ID of the terminal this process runs in, or undefined for external
+ * processes. Delegated to the backend so no backend-specific environment
+ * coupling leaks into the API layer.
+ */
+export function getSelfBackendId(opts?: ApiOpts): string | undefined {
+    return resolveBackend(opts).getSelfTerminalId();
 }
 
 /** Path of the bundled pi extension, for auto-loading into spawned co-agents */
@@ -489,7 +498,7 @@ export async function spawnCoAgentTask(
 ): Promise<CoAgentResult<CoAgentHandle>> {
     const backend = resolveBackend(opts);
     const defaultCwd = opts?.defaultCwd ?? getResolvedCoAgentConfig().defaultCwd;
-    const parentAddr = getSelfBackendId();
+    const parentAddr = getSelfBackendId(opts);
     const spawnParams: SpawnParams = {
         name: params.name,
         directory: params.directory ?? defaultCwd,
@@ -532,10 +541,10 @@ export async function spawnCoAgentTask(
  * Send a message to a co-agent.
  *
  * Durable plane by default: writes a sequenced message to the target's inbox
- * (keyed by terminal name) and rings the doorbell (one-line hc send ping).
+ * (keyed by terminal name) and rings the doorbell (one-line typed-plane ping).
  * The target's extension drains the inbox at turn end or on the doorbell.
  *
- * Falls back to legacy direct injection (hc send with envelope) when the
+ * Falls back to legacy direct injection (sendPrompt with envelope) when the
  * target has no inbox: not found, bare harness (per its spawn record), never
  * registered, remote (machine/t7 — inbox root is machine-local), or no usable
  * state root.
@@ -548,7 +557,7 @@ export async function messageCoAgentTask(
     const handle: CoAgentHandle = { backendId: params.backendId, status: 'running' };
 
     const info = await backend.getTerminal(handle);
-    // Remote targets (`machine/t7` in herdr) can never drain our machine-local
+    // Remote targets (`machine/t7`) can never drain our machine-local
     // inbox root — route them straight to the direct plane.
     const targetIsRemote = isRemoteTarget(params.backendId);
     const inboxKey =
@@ -569,7 +578,7 @@ export async function messageCoAgentTask(
         // receipt back. External senders without an inbox skip receipts.
         const fromKey = await resolveSelfInboxKey(opts);
         const outgoing: OutgoingInboxMessage = {
-            from: getSelfBackendId() ?? 'external',
+            from: getSelfBackendId(opts) ?? 'external',
             type: params.type ?? 'steer',
             body: params.prompt,
             ...(params.taskId ? { taskId: params.taskId } : {}),
@@ -588,7 +597,7 @@ export async function messageCoAgentTask(
     }
 
     // Fallback plane: direct text injection with envelope
-    const selfAddr = getSelfBackendId();
+    const selfAddr = getSelfBackendId(opts);
     const prompt = selfAddr ? messageEnvelope(selfAddr) + params.prompt : params.prompt;
     const sent = await backend.sendPrompt(handle, prompt);
     if (!sent.ok) return sent;
@@ -665,9 +674,9 @@ export async function interruptCoAgent(
 
 /**
  * List terminals known to the backend, optionally scoped.
- * 'co-agents': terminals marked by the co-agent label or name prefix.
+ * 'co-agents': terminals whose name carries the co-agent prefix.
  * 'children': co-agents whose spawn record names this terminal as parent
- * (errors when this process is not itself a herdr terminal).
+ * (errors when this process has no backend terminal identity).
  */
 export async function listCoAgentTerminals(
     opts?: ApiOpts & { scope?: ListScope }
@@ -684,10 +693,10 @@ export async function listCoAgentTerminals(
     if (scope === 'co-agents') return ok(candidates);
 
     // scope === 'children': match spawn records naming this terminal as parent
-    const selfAddr = getSelfBackendId();
+    const selfAddr = getSelfBackendId(opts);
     if (!selfAddr) {
         return err(
-            'children scope requires this process to run inside a herdr terminal (HC_TERMINAL_ID)'
+            'children scope requires this process to run inside a backend terminal (no terminal identity available)'
         );
     }
     const store = await getInboxStore(opts);
@@ -715,9 +724,10 @@ export async function getCoAgentTerminal(
  * re-wait vs interrupt vs kill from one result instead of re-polling blind.
  */
 export interface WaitSnapshot {
-    /** True when the wait ended without the agent stopping working: hc wait
-     * timed out or failed (stderr is not preserved on the snapshot path; the
-     * tool text carries the framing). False when aborted by user input. */
+    /** True when the wait did not observe the agent stopping working: it timed
+     * out or the backend wait failed (stderr is not preserved on the snapshot
+     * path; the tool text carries the framing). False when aborted by user
+     * input. */
     timedOut: boolean;
     /** True when the wait was aborted by user input (steering pause); the
      * agent had not necessarily stopped working — re-wait after handling */

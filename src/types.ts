@@ -120,7 +120,12 @@ export interface TerminalInfo {
  */
 export interface CoAgentBackend {
     readonly kind: CoAgentBackendKind;
-    /** Optional capability flags */
+    /**
+     * Backend ID of the terminal this process runs in, when the process is
+     * itself inside a backend terminal (parent/reply routing, self inbox).
+     * Undefined for external processes.
+     */
+    getSelfTerminalId(): string | undefined;
     /** Spawn a new co-agent */
     spawn(params: SpawnParams, harnessCmd: string[]): Promise<CoAgentResult<CoAgentHandle>>;
     /** Send a prompt to a running co-agent */
@@ -129,7 +134,7 @@ export interface CoAgentBackend {
     read(handle: CoAgentHandle): Promise<CoAgentResult<string>>;
     /** Get current identity/status */
     getIdentity(handle: CoAgentHandle): Promise<CoAgentResult<CoAgentHandle>>;
-    /** Get full terminal info including labels (when supported) */
+    /** Get full terminal info (labels, working state, turn) */
     getTerminal(handle: CoAgentHandle): Promise<CoAgentResult<TerminalInfo>>;
     /** Wait until the terminal's program stops working (idle or finished) */
     waitFor(

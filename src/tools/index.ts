@@ -14,7 +14,6 @@ import {
     waitForCoAgent,
     interruptCoAgent,
     getCoAgentBackend,
-    getSelfBackendId,
     registerCoAgentSelf,
     drainCoAgentInbox,
     type SpawnCoAgentParams,
@@ -235,7 +234,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         name: 'message_co_agent_parent',
         label: 'Message Co-Agent Parent',
         description:
-            "Send a message to the terminal that spawned this co-agent. Requires running inside a herdr terminal with a known parent. Use type 'report' for your final task report - that is how your parent knows the task is done.",
+            "Send a message to the terminal that spawned this co-agent (requires a spawn record naming a parent). Use type 'report' for your final task report - that is how your parent knows the task is done.",
         defaultActive: false,
         parameters: Type.Object({
             prompt: Type.String({ description: 'Message to send to the parent terminal' }),
@@ -247,19 +246,8 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
             ),
         }),
         execute: async (_toolCallId, params) => {
-            const selfAddr = getSelfBackendId();
-            if (!selfAddr) {
-                return {
-                    content: [
-                        {
-                            type: 'text',
-                            text: 'Not running inside a herdr terminal; cannot resolve parent.',
-                        },
-                    ],
-                    details: undefined,
-                    isError: true,
-                };
-            }
+            // Parent routing comes from the spawn record (written by the parent
+            // at spawn time), so no backend-specific environment is consulted.
             const spawned = await getSelfSpawnRecord();
             const parentAddr = spawned?.meta.parent;
             if (!parentAddr) {
@@ -267,7 +255,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                     content: [
                         {
                             type: 'text',
-                            text: 'Parent unknown: this terminal has no spawn record naming a parent (only children of a herdr-terminal parent can reply).',
+                            text: 'Parent unknown: this terminal has no spawn record naming a parent (only spawned co-agents can reply).',
                         },
                     ],
                     details: undefined,

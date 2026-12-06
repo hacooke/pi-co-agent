@@ -365,10 +365,10 @@ describe('api', () => {
         }
     });
 
-    it('listCoAgentTerminals children scope errors outside a herdr terminal', async () => {
+    it('listCoAgentTerminals children scope errors without a terminal identity', async () => {
         const result = await listCoAgentTerminals({ ...opts, scope: 'children' });
         expect(result.ok).toBe(false);
-        if (!result.ok) expect(result.error).toContain('HC_TERMINAL_ID');
+        if (!result.ok) expect(result.error).toContain('terminal identity');
     });
 
     it('interruptCoAgent presses the stop key without killing', async () => {
@@ -405,6 +405,7 @@ describe('api', () => {
         const calls: string[] = [];
         const fakeBackend: CoAgentBackend = {
             kind: 'fake',
+            getSelfTerminalId: () => undefined,
             spawn: async () => {
                 calls.push('spawn');
                 return { ok: true, value: { backendId: 'x', status: 'running' } };

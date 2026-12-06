@@ -26,6 +26,10 @@ export class HerdrBackend implements CoAgentBackend {
 
     constructor(private readonly context: BackendContext) {}
 
+    getSelfTerminalId(): string | undefined {
+        return process.env.HC_TERMINAL_ID || undefined;
+    }
+
     private executor(
         args: string[],
         extraEnv?: Record<string, string>,
