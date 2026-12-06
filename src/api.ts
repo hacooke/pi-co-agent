@@ -267,9 +267,21 @@ export async function collectMailForInjection(
     if (!(await store.hasInbox(key))) return undefined;
     const messages = await store.drain(key);
     if (messages.length === 0) return undefined;
+    const injectable = messages.filter(m => m.type !== 'control');
+    // `control` messages (read receipts) are consumed immediately — injecting
+    // them would spend a continuation turn on noise, and their content is
+    // already reflected in the sender's state. Acking them cannot generate
+    // receipts (control messages are never receipted). Note: because this hook
+    // acks control on every run, receipts are effectively store-level data
+    // (external orchestrators reading the state dir, e.g. pi-workflows); the
+    // in-session drain_inbox tool sees them only best-effort, within the same
+    // run before settle.
+    const controlIds = messages.filter(m => m.type === 'control').map(m => m.id);
+    if (controlIds.length > 0) await store.ack(key, controlIds);
+    if (injectable.length === 0) return undefined;
     return {
-        mail: formatInboxMessages(messages),
-        messageIds: messages.map(m => m.id),
+        mail: formatInboxMessages(injectable),
+        messageIds: injectable.map(m => m.id),
     };
 }
 
@@ -549,11 +561,15 @@ export async function messageCoAgentTask(
     }
 
     if (store && inboxKey && !isBare && (await store.hasInbox(inboxKey))) {
+        // Attach the sender's inbox key so the receiver's ack can post a read
+        // receipt back (011). External senders without an inbox skip receipts.
+        const fromKey = await resolveSelfInboxKey(opts);
         const outgoing: OutgoingInboxMessage = {
             from: getSelfBackendId() ?? 'external',
             type: params.type ?? 'steer',
             body: params.prompt,
             ...(params.taskId ? { taskId: params.taskId } : {}),
+            ...(fromKey ? { fromKey } : {}),
         };
         await store.send(inboxKey, outgoing);
         // Unconditional doorbell: idempotent ping, intercepted by the target's

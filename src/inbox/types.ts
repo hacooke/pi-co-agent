@@ -25,11 +25,13 @@ export interface InboxMessage {
     replyTo?: string;
     /** Message content */
     body: string;
+    /** Sender's inbox key (when the sender has one) — delivery target for read receipts */
+    fromKey?: string;
 }
 
 /** Fields a sender provides; id/seq/to/at are assigned by the store */
 export type OutgoingInboxMessage = Pick<InboxMessage, 'from' | 'type' | 'body'> &
-    Partial<Pick<InboxMessage, 'taskId' | 'replyTo'>>;
+    Partial<Pick<InboxMessage, 'taskId' | 'replyTo' | 'fromKey'>>;
 
 /** One-line doorbell ping sent through the typed plane to wake an idle receiver */
 export const CO_AGENT_DOORBELL = '[co-agent-mail]';

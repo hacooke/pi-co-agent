@@ -291,6 +291,58 @@ describe('api inbox delivery', () => {
         expect(await collectMailForInjection(opts)).toBeUndefined();
     });
 
+    it('read receipts: ack posts a control receipt to the sender inbox; injection skips control', async () => {
+        // Sender = registered (unnamed) parent, receiver = named child
+        process.env.HC_TERMINAL_ID = 't-parent';
+        const parentOpts: ApiOpts = {
+            backend: new HerdrBackend({
+                executor: async args => {
+                    captured.push(args);
+                    const cmd = args[1] ?? '';
+                    if (cmd === 'get') {
+                        return {
+                            stdout: JSON.stringify({
+                                address: args[2],
+                                name: args[2] === 't-addr' ? 'co-agent-dev' : '',
+                                state: 'live',
+                            }),
+                            stderr: '',
+                            exitCode: 0,
+                        };
+                    }
+                    return { stdout: '', stderr: '', exitCode: 0 };
+                },
+            }),
+            inboxStore: store,
+        };
+        await store.ensureInbox('inbox-t-parent');
+        await store.ensureInbox('co-agent-dev'); // child inbox (spawn would pre-create it)
+
+        // Parent → child (registered target), sender key attached
+        await messageCoAgentTask({ backendId: 't-addr', prompt: 'do work' }, parentOpts);
+
+        // Child side: drain + ack (as the extension would)
+        const childBatch = await store.drain('co-agent-dev');
+        expect(childBatch).toHaveLength(1);
+        expect(childBatch[0]!.fromKey).toBe('inbox-t-parent');
+        await store.ack(
+            'co-agent-dev',
+            childBatch.map(m => m.id)
+        );
+
+        // Receipt posted back to the parent's inbox
+        const parentMail = await store.drain('inbox-t-parent');
+        expect(parentMail).toHaveLength(1);
+        expect(parentMail[0]!.type).toBe('control');
+        expect(parentMail[0]!.replyTo).toBe(childBatch[0]!.id);
+        expect(parentMail[0]!.from).toBe('co-agent-dev');
+
+        // Injection skips control-only batches (no wasted continuation turn)
+        const injectable = await collectMailForInjection(parentOpts);
+        expect(injectable).toBeUndefined();
+        expect(await store.pendingCount('inbox-t-parent')).toBe(0);
+    });
+
     it('spawnCoAgentTask pre-creates the child inbox and the parent inbox', async () => {
         process.env.HC_TERMINAL_ID = 't76';
         opts = {

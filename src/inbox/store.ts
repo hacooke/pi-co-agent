@@ -218,9 +218,29 @@ export class InboxStore {
         const ackedDir = this.ackedDir(key);
         await fs.mkdir(ackedDir, { recursive: true });
         const idSuffixes = new Set(messageIds.map(id => `-${id}.json`));
+        const receiptTargets: { fromKey: string; messageId: string }[] = [];
         for (const file of files) {
             if (!idSuffixes.has(file.slice(file.indexOf('-')))) continue;
-            await fs.rename(path.join(leasedDir, file), path.join(ackedDir, file)).catch(() => {});
+            const source = path.join(leasedDir, file);
+            const target = path.join(ackedDir, file);
+            await fs.rename(source, target).catch(() => {});
+            // Read receipt (011): parse the acked message for sender + type
+            try {
+                const parsed = JSON.parse(await fs.readFile(target, 'utf8')) as unknown;
+                if (isValidMessage(parsed) && parsed.type !== 'control' && parsed.fromKey) {
+                    receiptTargets.push({ fromKey: parsed.fromKey, messageId: parsed.id });
+                }
+            } catch {
+                // Malformed: no receipt possible
+            }
+        }
+        for (const { fromKey, messageId } of receiptTargets) {
+            await this.send(fromKey, {
+                from: key,
+                type: 'control',
+                replyTo: messageId,
+                body: 'acked',
+            }).catch(() => {});
         }
     }
 

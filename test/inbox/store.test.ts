@@ -152,6 +152,56 @@ describe('InboxStore', () => {
         expect(acked).toHaveLength(1); // stale 'one' gone, fresh 'two' kept
     });
 
+    it("acked messages generate read receipts to the sender's fromKey", async () => {
+        const sent = await store.send('agent-i', {
+            from: 'parent-addr',
+            fromKey: 'inbox-parent',
+            type: 'task',
+            body: 'do the thing',
+        });
+        const batch = await store.drain('agent-i');
+        expect(batch).toHaveLength(1);
+
+        // Before ack: no receipt
+        expect(await store.drain('inbox-parent')).toEqual([]);
+
+        await store.ack(
+            'agent-i',
+            batch.map(m => m.id)
+        );
+
+        // Receipt landed in the sender's inbox, control-type, replyTo set
+        const receipts = await store.drain('inbox-parent');
+        expect(receipts).toHaveLength(1);
+        expect(receipts[0]!.type).toBe('control');
+        expect(receipts[0]!.replyTo).toBe(sent.id);
+        expect(receipts[0]!.from).toBe('agent-i');
+        expect(receipts[0]!.body).toBe('acked');
+    });
+
+    it('control messages and fromKey-less messages never generate receipts', async () => {
+        const control = await store.send('agent-j', {
+            from: 'somewhere',
+            fromKey: 'inbox-somewhere',
+            type: 'control',
+            body: 'acked',
+        });
+        const noKey = await store.send('agent-j', {
+            from: 'external',
+            type: 'task',
+            body: 'no receipt target',
+        });
+        const batch = await store.drain('agent-j');
+        await store.ack(
+            'agent-j',
+            batch.map(m => m.id)
+        );
+
+        expect(await store.drain('inbox-somewhere')).toEqual([]);
+        expect(control.type).toBe('control');
+        expect(noKey.fromKey).toBeUndefined();
+    });
+
     it('sanitizeInboxKey rejects empty/path-like keys and strips unsafe chars', () => {
         expect(sanitizeInboxKey('co-agent-dev')).toBe('co-agent-dev');
         expect(sanitizeInboxKey('weird name/..')).toBe('weird-name-..');
