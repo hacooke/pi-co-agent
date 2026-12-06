@@ -562,7 +562,7 @@ export async function messageCoAgentTask(
 
     if (store && inboxKey && !isBare && (await store.hasInbox(inboxKey))) {
         // Attach the sender's inbox key so the receiver's ack can post a read
-        // receipt back (011). External senders without an inbox skip receipts.
+        // receipt back. External senders without an inbox skip receipts.
         const fromKey = await resolveSelfInboxKey(opts);
         const outgoing: OutgoingInboxMessage = {
             from: getSelfBackendId() ?? 'external',
@@ -752,19 +752,104 @@ export async function setCoAgentStatus(
 }
 
 /**
+ * State snapshot attached to every wait result: lets the parent decide
+ * re-wait vs interrupt vs kill from one result instead of re-polling blind.
+ */
+export interface WaitSnapshot {
+    /** True when the wait ended without the agent stopping working: hc wait
+     * timed out or failed (stderr is not preserved on the snapshot path; the
+     * tool text carries the framing). False when aborted by user input. */
+    timedOut: boolean;
+    /** True when the wait was aborted by user input (steering pause); the
+     * agent had not necessarily stopped working — re-wait after handling */
+    interruptedByUser: boolean;
+    /** Terminal state (live/finished/...) */
+    state?: string | undefined;
+    /** Ingested agent working state (working/idle/done), when reported */
+    agentStatus?: string | undefined;
+    /** Agent turn count, when reported */
+    turn?: number | undefined;
+    /** Last co-agent.status label value, when set */
+    lastStatus?: string | undefined;
+}
+
+/**
+ * Build the wait snapshot from the terminal's current info. Errors degrade to
+ * an outcome-only snapshot — the outcome itself is still valid.
+ */
+async function buildWaitSnapshot(
+    backendId: string,
+    outcome: { timedOut: boolean; interruptedByUser: boolean },
+    opts?: ApiOpts
+): Promise<WaitSnapshot> {
+    const snapshot: WaitSnapshot = { ...outcome };
+    try {
+        const info = await resolveBackend(opts).getTerminal({ backendId, status: 'running' });
+        if (info.ok) {
+            snapshot.state = info.value.state;
+            snapshot.agentStatus = info.value.agentStatus;
+            snapshot.turn = info.value.turn;
+            snapshot.lastStatus = info.value.labels?.[CO_AGENT_LABELS.STATUS];
+        }
+    } catch {
+        // Outcome-only snapshot
+    }
+    return snapshot;
+}
+
+/** AbortControllers of in-flight waits, for the steering-pause hook */
+const activeWaitControllers = new Set<AbortController>();
+
+/**
+ * Abort all in-flight `waitForCoAgent` calls (steering pause): user input
+ * arrives while a parent is blocked waiting → the wait returns immediately
+ * with its snapshot, the user's message gets processed, the model can re-wait.
+ * Returns the number of waits aborted.
+ */
+export function pauseActiveWaits(): number {
+    const count = activeWaitControllers.size;
+    for (const controller of activeWaitControllers) controller.abort();
+    activeWaitControllers.clear();
+    return count;
+}
+
+/**
  * Wait until a co-agent's program stops working (idle or finished).
  * Blocks up to timeoutMs (default: configured defaultTimeoutMs).
+ *
+ * Returns a WaitSnapshot in all cases — including timeout and steering pause
+ * (user input aborts the wait; see pauseActiveWaits) — so the parent always
+ * gets enough context to decide re-wait vs interrupt vs kill.
  */
 export async function waitForCoAgent(
     backendId: string,
     opts?: ApiOpts & { timeoutMs?: number | undefined }
-): Promise<CoAgentResult<void>> {
-    return resolveBackend(opts).waitFor(
-        { backendId, status: 'running' },
-        {
-            timeoutMs: opts?.timeoutMs,
+): Promise<CoAgentResult<WaitSnapshot>> {
+    const controller = new AbortController();
+    activeWaitControllers.add(controller);
+    try {
+        const result = await resolveBackend(opts).waitFor(
+            { backendId, status: 'running' },
+            { timeoutMs: opts?.timeoutMs, signal: controller.signal }
+        );
+        if (result.ok) {
+            return ok(
+                await buildWaitSnapshot(
+                    backendId,
+                    { timedOut: false, interruptedByUser: false },
+                    opts
+                )
+            );
         }
-    );
+        const snapshot = await buildWaitSnapshot(
+            backendId,
+            { timedOut: !controller.signal.aborted, interruptedByUser: controller.signal.aborted },
+            opts
+        );
+        return ok(snapshot);
+    } finally {
+        activeWaitControllers.delete(controller);
+    }
 }
 
 /** Re-export types for convenience */

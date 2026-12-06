@@ -7,13 +7,20 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 export interface CommandExecutor {
-    (args: string[], env?: Record<string, string>, timeoutMs?: number): Promise<CommandResult>;
+    (
+        args: string[],
+        env?: Record<string, string>,
+        timeoutMs?: number,
+        signal?: AbortSignal | undefined
+    ): Promise<CommandResult>;
 }
 
 export interface CommandResult {
     stdout: string;
     stderr: string;
     exitCode: number;
+    /** True when the process was killed via the caller's AbortSignal */
+    aborted?: boolean;
 }
 
 const execFileAsync = promisify(execFile);
@@ -25,7 +32,8 @@ const execFileAsync = promisify(execFile);
 export async function system_executor(
     args: string[],
     env?: Record<string, string>,
-    timeoutMs?: number
+    timeoutMs?: number,
+    signal?: AbortSignal
 ): Promise<CommandResult> {
     const launchTimeoutMs = timeoutMs ?? 300000;
     const [cmd, ...cmdArgs] = args;
@@ -37,9 +45,18 @@ export async function system_executor(
             encoding: 'utf8' as const,
             timeout: launchTimeoutMs,
             env: env ?? process.env,
+            signal,
         });
         return { stdout, stderr, exitCode: 0 };
     } catch (error: any) {
+        if (signal?.aborted) {
+            return {
+                stdout: error.stdout ?? '',
+                stderr: error.stderr ?? error.message ?? String(error),
+                exitCode: error.status ?? 130,
+                aborted: true,
+            };
+        }
         return {
             stdout: error.stdout ?? '',
             stderr: error.stderr ?? error.message ?? String(error),

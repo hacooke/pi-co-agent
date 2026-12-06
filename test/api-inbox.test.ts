@@ -16,6 +16,8 @@ import {
     ackCoAgentMail,
     spawnCoAgentTask,
     closeCoAgentTask,
+    waitForCoAgent,
+    pauseActiveWaits,
     CO_AGENT_DOORBELL,
     type ApiOpts,
 } from 'pi-co-agent/api.js';
@@ -289,6 +291,97 @@ describe('api inbox delivery', () => {
         // Ack (as the extension does after injection commits) → consumed
         await ackCoAgentMail(redelivered!.messageIds, opts);
         expect(await collectMailForInjection(opts)).toBeUndefined();
+    });
+
+    it('wait returns a state snapshot on success and on timeout', async () => {
+        // Success path: wait ok, snapshot from hc get
+        const okResult = await waitForCoAgent('t-addr', opts);
+        expect(okResult.ok).toBe(true);
+        if (okResult.ok) {
+            expect(okResult.value.timedOut).toBe(false);
+            expect(okResult.value.interruptedByUser).toBe(false);
+            expect(okResult.value.state).toBe('live');
+        }
+
+        // Timeout path: hc wait exits non-zero → snapshot with timedOut
+        const timeoutBackend = new HerdrBackend({
+            executor: async args => {
+                captured.push(args);
+                if ((args[1] ?? '') === 'wait') {
+                    return { stdout: '', stderr: 'timed out', exitCode: 1 };
+                }
+                return {
+                    stdout: JSON.stringify({
+                        address: 't-addr',
+                        name: 'co-agent-dev',
+                        state: 'live',
+                        status: 'working',
+                        turn: 7,
+                        labels: { 'co-agent.status': 'still on it' },
+                    }),
+                    stderr: '',
+                    exitCode: 0,
+                };
+            },
+        });
+        const timeoutResult = await waitForCoAgent('t-addr', { backend: timeoutBackend });
+        expect(timeoutResult.ok).toBe(true);
+        if (timeoutResult.ok) {
+            expect(timeoutResult.value.timedOut).toBe(true);
+            expect(timeoutResult.value.agentStatus).toBe('working');
+            expect(timeoutResult.value.turn).toBe(7);
+            expect(timeoutResult.value.lastStatus).toBe('still on it');
+        }
+    });
+
+    it('user input pauses an in-flight wait (steering pause)', async () => {
+        // hc wait that only returns when aborted (simulates a long wait)
+        const abortableBackend = new HerdrBackend({
+            executor: async (args, _env, _timeoutMs, signal) => {
+                captured.push(args);
+                if ((args[1] ?? '') === 'wait') {
+                    return new Promise(resolve => {
+                        if (signal?.aborted) {
+                            resolve({
+                                stdout: '',
+                                stderr: 'aborted',
+                                exitCode: 130,
+                                aborted: true,
+                            });
+                            return;
+                        }
+                        signal?.addEventListener('abort', () =>
+                            resolve({ stdout: '', stderr: 'aborted', exitCode: 130, aborted: true })
+                        );
+                    });
+                }
+                return {
+                    stdout: JSON.stringify({
+                        address: 't-addr',
+                        name: 'co-agent-dev',
+                        state: 'live',
+                        status: 'working',
+                        turn: 3,
+                    }),
+                    stderr: '',
+                    exitCode: 0,
+                };
+            },
+        });
+
+        const waitPromise = waitForCoAgent('t-addr', { backend: abortableBackend });
+
+        // Simulate the user typing while the wait is in flight
+        const aborted = pauseActiveWaits();
+        expect(aborted).toBe(1);
+
+        const result = await waitPromise;
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+            expect(result.value.interruptedByUser).toBe(true);
+            expect(result.value.timedOut).toBe(false);
+            expect(result.value.turn).toBe(3);
+        }
     });
 
     it('read receipts: ack posts a control receipt to the sender inbox; injection skips control', async () => {

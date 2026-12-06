@@ -224,7 +224,7 @@ export class InboxStore {
             const source = path.join(leasedDir, file);
             const target = path.join(ackedDir, file);
             await fs.rename(source, target).catch(() => {});
-            // Read receipt (011): parse the acked message for sender + type
+            // Read receipt: parse the acked message for sender + type
             try {
                 const parsed = JSON.parse(await fs.readFile(target, 'utf8')) as unknown;
                 if (isValidMessage(parsed) && parsed.type !== 'control' && parsed.fromKey) {

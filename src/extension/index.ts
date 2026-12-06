@@ -21,6 +21,7 @@ import {
     registerCoAgentTools,
     collectMailForInjection,
     ackCoAgentMail,
+    pauseActiveWaits,
     getCoAgentTerminal,
     getSelfBackendId,
     shouldNudgeQuietRun,
@@ -61,6 +62,16 @@ export default function (pi: ExtensionAPI) {
             coAgentToolUsedSinceLastSettle = true;
             quietRunNudgesSent = 0;
         }
+    });
+
+    // Steering pause: user input during a blocking wait_co_agent aborts
+    // the wait so the user's message is processed immediately. Only for
+    // human-typed input — the doorbell ping (also interactive input) reaching
+    // an idle parent aborts nothing (no wait in flight), and if one is in
+    // flight, pausing is still correct: the ping handler drains mail anyway.
+    pi.on('input', async event => {
+        if (event.source !== 'interactive') return;
+        pauseActiveWaits();
     });
 
     /** Spawned co-agent with a known parent? Resolved lazily, cached. */
@@ -149,9 +160,8 @@ export default function (pi: ExtensionAPI) {
         // eliminate — the crash window: a crash after ack but before pi commits
         // the returned entries still loses that mail (pi has no post-commit
         // hook). The alternative — never acking — risks infinite redelivery
-        // loops, so this residual window is accepted and documented in
-        // backlog/010. A crash before this point leaves the lease to expire
-        // and redeliver.
+        // loops, so this residual window is accepted. A crash before this
+        // point leaves the lease to expire and redeliver.
         if (collected) await ackCoAgentMail(collected.messageIds);
         return { entries, continue: true };
     });

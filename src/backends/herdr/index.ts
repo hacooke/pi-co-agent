@@ -32,10 +32,11 @@ export class HerdrBackend implements CoAgentBackend {
     private executor(
         args: string[],
         extraEnv?: Record<string, string>,
-        timeoutMs?: number
+        timeoutMs?: number,
+        signal?: AbortSignal | undefined
     ): Promise<CommandResult> {
         const env = { ...this.context.defaultEnv, ...extraEnv };
-        return this.context.executor(args, env, timeoutMs);
+        return this.context.executor(args, env, timeoutMs, signal);
     }
 
     async spawn(params: SpawnParams, harnessCmd: string[]): Promise<CoAgentResult<CoAgentHandle>> {
@@ -371,16 +372,18 @@ export class HerdrBackend implements CoAgentBackend {
 
     async waitFor(
         handle: CoAgentHandle,
-        opts?: { timeoutMs?: number | undefined }
+        opts?: { timeoutMs?: number | undefined; signal?: AbortSignal | undefined }
     ): Promise<CoAgentResult<void>> {
         const timeoutMs = opts?.timeoutMs ?? this.context.defaultTimeoutMs ?? 300000;
-        const result = await this.executor([
-            'hc',
-            'wait',
-            handle.backendId,
-            '--timeout',
-            String(Math.ceil(timeoutMs / 1000)),
-        ]);
+        const result = await this.executor(
+            ['hc', 'wait', handle.backendId, '--timeout', String(Math.ceil(timeoutMs / 1000))],
+            undefined,
+            timeoutMs,
+            opts?.signal
+        );
+        if (result.aborted) {
+            return err('hc wait aborted');
+        }
         if (result.exitCode !== 0) {
             return err(`hc wait failed or timed out: ${result.stderr || result.stdout}`);
         }

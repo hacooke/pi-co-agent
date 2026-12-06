@@ -11,7 +11,6 @@ import {
     closeCoAgentTask,
     listCoAgentTerminals,
     getCoAgentTerminal,
-    getCoAgentStatus,
     setCoAgentStatus,
     waitForCoAgent,
     interruptCoAgent,
@@ -360,7 +359,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         name: 'wait_co_agent',
         label: 'Wait For Co-Agent',
         description:
-            "Block until a co-agent's program stops working (idle or finished). Use instead of polling, sleeping, or reading the terminal. The co-agent's final report arrives as a message afterwards; check its published status for structured results.",
+            "Block until a co-agent's program stops working (idle or finished). Use instead of polling, sleeping, or reading the terminal. The co-agent's final report arrives as a message afterwards; check its published status for structured results. User input pauses the wait: if your human steers mid-wait, the call returns a state snapshot immediately.",
         parameters: Type.Object({
             backendId: Type.String({ description: 'Terminal address of the co-agent' }),
             timeoutMs: Type.Optional(
@@ -371,23 +370,35 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
             const result = await waitForCoAgent(params.backendId, { timeoutMs: params.timeoutMs });
             if (!result.ok) {
                 return {
-                    content: [{ type: 'text', text: `Wait failed or timed out: ${result.error}` }],
+                    content: [{ type: 'text', text: `Wait failed: ${result.error}` }],
                     details: undefined,
                     isError: true,
                 };
             }
-            const status = await getCoAgentStatus(params.backendId);
-            const statusText =
-                status.ok && status.value !== undefined
-                    ? ` Last reported status: ${JSON.stringify(status.value.value)}`
-                    : '';
+            const snap = result.value;
+            const parts: string[] = [];
+            if (snap.interruptedByUser) {
+                parts.push(
+                    'Paused: your user sent a message mid-wait. Handle it, then wait again if needed.'
+                );
+            } else if (snap.timedOut) {
+                parts.push(
+                    `Timed out without the co-agent stopping working — it may still be working, or wedged, or in a nudge cycle (a quiet run can transiently look done). Re-wait to keep waiting.`
+                );
+            } else {
+                parts.push('Co-agent stopped working.');
+            }
+            const stateBits = [
+                snap.state ? `state=${snap.state}` : undefined,
+                snap.agentStatus ? `agentStatus=${snap.agentStatus}` : undefined,
+                snap.turn !== undefined ? `turn=${snap.turn}` : undefined,
+            ]
+                .filter(Boolean)
+                .join(' ');
+            if (stateBits) parts.push(`Snapshot: ${stateBits}`);
+            if (snap.lastStatus !== undefined) parts.push(`Last status: ${snap.lastStatus}`);
             return {
-                content: [
-                    {
-                        type: 'text',
-                        text: `Co-agent ${params.backendId} is now idle or finished.${statusText}`,
-                    },
-                ],
+                content: [{ type: 'text', text: parts.join(' ') }],
                 details: undefined,
             };
         },

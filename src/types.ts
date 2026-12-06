@@ -88,7 +88,8 @@ export interface BackendContext {
     executor: (
         args: string[],
         env?: Record<string, string>,
-        timeoutMs?: number
+        timeoutMs?: number,
+        signal?: AbortSignal | undefined
     ) => Promise<CommandResult>;
     /** Default launch timeout in ms */
     defaultTimeoutMs?: number | undefined;
@@ -103,6 +104,8 @@ export interface CommandResult {
     stdout: string;
     stderr: string;
     exitCode: number;
+    /** True when the process was killed via the caller's AbortSignal */
+    aborted?: boolean;
 }
 
 /**
@@ -160,7 +163,7 @@ export interface CoAgentBackend {
     /** Wait until the terminal's program stops working (idle or finished) */
     waitFor(
         handle: CoAgentHandle,
-        opts?: { timeoutMs?: number | undefined }
+        opts?: { timeoutMs?: number | undefined; signal?: AbortSignal | undefined }
     ): Promise<CoAgentResult<void>>;
     /** Interrupt a running co-agent (press its stop key); it stays alive for steering */
     interrupt(handle: CoAgentHandle): Promise<CoAgentResult<void>>;
