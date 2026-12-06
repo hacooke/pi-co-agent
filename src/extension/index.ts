@@ -20,6 +20,8 @@ import {
     initCoAgentApi,
     registerCoAgentTools,
     activateTools,
+    quarantineCoAgentInbox,
+    setSessionStartedAt,
     collectMailForInjection,
     ackCoAgentMail,
     pauseActiveWaits,
@@ -46,14 +48,24 @@ export default function (pi: ExtensionAPI) {
     let coAgentToolUsedSinceLastSettle = false;
     let quietRunNudgesSent = 0;
     let selfIsSpawnedCoAgent: boolean | undefined;
+    /** When this session started; mail older than this predates the session */
+    let sessionStartedAt: number | undefined;
 
     // Initialize the high-level API and register tools on session start.
     // Config is read from config files / env vars (see src/config.ts), not Pi settings,
     // so the same config sources work for processes external to Pi.
     // No subprocess work here: inbox keys resolve lazily on first mail contact.
-    pi.on('session_start', async () => {
+    pi.on('session_start', async event => {
         initCoAgentApi();
         registerCoAgentTools(pi);
+        sessionStartedAt = Date.now();
+        setSessionStartedAt(sessionStartedAt);
+        // The mailbox belongs to the terminal, not the session: a fresh session
+        // (or fork) in the same terminal would otherwise inherit a previous
+        // task's undrained mail. Quarantine it instead of deleting it.
+        if (event.reason === 'new' || event.reason === 'fork') {
+            await quarantineCoAgentInbox().catch(() => 0);
+        }
         // Spawned children get their receive path (reply + drain) active from
         // turn 1 — no unlock step in the child's critical path. Detection is
         // the spawn record written by the parent next to the child's inbox;
@@ -103,7 +115,9 @@ export default function (pi: ExtensionAPI) {
     // drained and injected instead. Unconditional doorbells make this race-free.
     pi.on('input', async event => {
         if (event.text.trim() !== CO_AGENT_DOORBELL) return;
-        const collected = await collectMailForInjection();
+        const collected = await collectMailForInjection(
+            sessionStartedAt !== undefined ? { sessionStartedAt } : undefined
+        );
         if (!collected) return { action: 'handled' };
         pi.sendMessage(
             {
@@ -128,7 +142,9 @@ export default function (pi: ExtensionAPI) {
     // reminder only works if the model gets a chance to act on it. Bounded to
     // MAX_QUIET_RUN_NUDGES per communication streak.
     pi.on('agent_before_settle', async () => {
-        const collected = await collectMailForInjection();
+        const collected = await collectMailForInjection(
+            sessionStartedAt !== undefined ? { sessionStartedAt } : undefined
+        );
         const entries: {
             type: 'custom_message';
             customType: string;

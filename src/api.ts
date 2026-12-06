@@ -110,6 +110,21 @@ export interface ApiOpts {
     defaultCwd?: string;
     /** Use a specific inbox store instead of the module default (DI/tests) */
     inboxStore?: InboxStore;
+    /** When this session started (epoch ms), used to mark mail queued before it */
+    sessionStartedAt?: number;
+}
+
+/** When the current session started, for marking mail queued before it */
+let sessionStartedAtMs: number | undefined;
+
+/** Record when this session started (called by the extension on session_start) */
+export function setSessionStartedAt(ms: number): void {
+    sessionStartedAtMs = ms;
+}
+
+/** When this session started, if known */
+export function getSessionStartedAt(): number | undefined {
+    return sessionStartedAtMs;
 }
 
 /** Scope for listCoAgentTerminals */
@@ -272,7 +287,10 @@ export async function collectMailForInjection(
     if (controlIds.length > 0) await store.ack(key, controlIds);
     if (injectable.length === 0) return undefined;
     return {
-        mail: formatInboxMessages(injectable),
+        mail: formatInboxMessages(
+            injectable,
+            opts?.sessionStartedAt !== undefined ? { sessionStartedAt: opts.sessionStartedAt } : {}
+        ),
         messageIds: injectable.map(m => m.id),
     };
 }
@@ -346,6 +364,20 @@ export async function drainCoAgentInbox(opts?: ApiOpts): Promise<CoAgentResult<I
         messages.map(m => m.id)
     );
     return ok(messages);
+}
+
+/**
+ * Move this terminal's undrained mail aside as stale. Called when the user
+ * explicitly starts a fresh session: the mailbox belongs to the terminal, so
+ * a previous task's leftovers must not be injected into unrelated work.
+ * Returns the number of messages quarantined.
+ */
+export async function quarantineCoAgentInbox(opts?: ApiOpts): Promise<number> {
+    const key = await resolveSelfInboxKey(opts);
+    if (!key) return 0;
+    const store = await getInboxStore(opts);
+    if (!(await store.hasInbox(key))) return 0;
+    return store.quarantineInbox(key);
 }
 
 /** Remove an agent's entire inbox state (used when closing a co-agent) */

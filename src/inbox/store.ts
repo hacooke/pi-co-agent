@@ -27,8 +27,22 @@ export interface InboxStoreOptions {
     /** Lease expiry for drained-but-unacked messages (default ~10 min, must
      * exceed normal turn duration). Expired leases redeliver on the next drain. */
     leaseTtlMs?: number;
+    /** Age past which undrained inbox mail is quarantined to `stale/` (default 30d) */
+    inboxTtlMs?: number;
+    /** Age past which quarantined mail is deleted (default 90d) */
+    staleTtlMs?: number;
+    /** Minimum interval between retention sweeps per agent (default 1h; 0 = every drain) */
+    gcSweepIntervalMs?: number;
 }
 
+/** Undrained inbox mail is quarantined to `stale/` past this age */
+const DEFAULT_INBOX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** Minimum interval between retention sweeps for one agent */
+const GC_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+/** Marker holding the last sweep time */
+const GC_STAMP_FILE = '.gc-stale';
+/** Quarantined mail is deleted past this age */
+const DEFAULT_STALE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 /** Default lease TTL: drained-but-unacked messages redeliver after this */
 const DEFAULT_LEASE_TTL_MS = 10 * 60 * 1000;
 
@@ -78,6 +92,10 @@ export class InboxStore {
         return path.join(this.agentDir(key), 'leased');
     }
 
+    private staleDir(key: string): string {
+        return path.join(this.agentDir(key), 'stale');
+    }
+
     private claimsDir(key: string): string {
         return path.join(this.agentDir(key), 'claims');
     }
@@ -102,6 +120,7 @@ export class InboxStore {
         await fs.mkdir(this.leasedDir(key), { recursive: true });
         await fs.mkdir(this.ackedDir(key), { recursive: true });
         await fs.mkdir(this.claimsDir(key), { recursive: true });
+        await fs.mkdir(this.staleDir(key), { recursive: true });
     }
 
     /** Write the spawn record for an agent (overwrites) */
@@ -207,6 +226,7 @@ export class InboxStore {
      */
     async drain(key: string): Promise<InboxMessage[]> {
         await this.reclaimExpiredLeases(key);
+        await this.gcStaleInbox(key);
         const dir = this.inboxDir(key);
         let all: string[];
         try {
@@ -348,6 +368,93 @@ export class InboxStore {
                 }
             } catch {
                 // Claim released or removed concurrently
+            }
+        }
+    }
+
+    /**
+     * Move all undrained mail aside as stale, retaining it for inspection.
+     * Used when the user explicitly starts a fresh session: mail queued for a
+     * previous task should neither be injected nor silently deleted.
+     * Returns the number of messages quarantined.
+     */
+    async quarantineInbox(key: string): Promise<number> {
+        const inboxDir = this.inboxDir(key);
+        let entries: string[];
+        try {
+            entries = await fs.readdir(inboxDir);
+        } catch {
+            return 0;
+        }
+        const staleDir = this.staleDir(key);
+        await fs.mkdir(staleDir, { recursive: true });
+        let moved = 0;
+        for (const entry of entries) {
+            if (!entry.endsWith('.json')) continue;
+            try {
+                await fs.rename(path.join(inboxDir, entry), path.join(staleDir, entry));
+                moved += 1;
+            } catch {
+                // Raced with a drain
+            }
+        }
+        return moved;
+    }
+
+    /**
+     * Bounded retention for mail nobody drained: inbox mail past inboxTtlMs is
+     * moved to `stale/`, and stale mail past staleTtlMs is deleted. Leased mail
+     * is never touched here — it belongs to an in-flight delivery.
+     */
+    private async gcStaleInbox(key: string): Promise<void> {
+        const nowMs = Date.now();
+        // Sweeping stats every retained file, so run it rarely rather than on
+        // every drain: one marker file per agent holds the last sweep time.
+        const sweepIntervalMs = this.options.gcSweepIntervalMs ?? GC_SWEEP_INTERVAL_MS;
+        const stampPath = path.join(this.agentDir(key), GC_STAMP_FILE);
+        try {
+            const stamp = Number.parseInt(await fs.readFile(stampPath, 'utf8'), 10);
+            if (Number.isFinite(stamp) && nowMs - stamp < sweepIntervalMs) return;
+        } catch {
+            // No stamp yet: sweep
+        }
+        await fs.writeFile(stampPath, String(nowMs), 'utf8').catch(() => {});
+        const inboxTtlMs = this.options.inboxTtlMs ?? DEFAULT_INBOX_TTL_MS;
+        const staleTtlMs = this.options.staleTtlMs ?? DEFAULT_STALE_TTL_MS;
+        const inboxDir = this.inboxDir(key);
+        const staleDir = this.staleDir(key);
+        let inboxEntries: string[];
+        try {
+            inboxEntries = await fs.readdir(inboxDir);
+        } catch {
+            return;
+        }
+        for (const entry of inboxEntries) {
+            if (!entry.endsWith('.json')) continue;
+            const source = path.join(inboxDir, entry);
+            try {
+                const stat = await fs.stat(source);
+                if (nowMs - stat.mtimeMs <= inboxTtlMs) continue;
+                await fs.mkdir(staleDir, { recursive: true });
+                await fs.rename(source, path.join(staleDir, entry));
+            } catch {
+                // Raced with a drain or another GC
+            }
+        }
+        let staleEntries: string[];
+        try {
+            staleEntries = await fs.readdir(staleDir);
+        } catch {
+            return;
+        }
+        for (const entry of staleEntries) {
+            if (!entry.endsWith('.json')) continue;
+            const target = path.join(staleDir, entry);
+            try {
+                const stat = await fs.stat(target);
+                if (nowMs - stat.mtimeMs > staleTtlMs) await fs.rm(target, { force: true });
+            } catch {
+                // Raced with another GC
             }
         }
     }

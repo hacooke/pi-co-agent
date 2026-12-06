@@ -211,19 +211,51 @@ describe('InboxStore', () => {
     });
 
     it('formatInboxMessages renders one header per message', () => {
-        const text = formatInboxMessages([
-            {
-                id: 'id-1',
-                seq: 3,
-                from: 'parent',
-                to: 'me',
-                at: '2026-01-01T00:00:00Z',
-                type: 'report',
-                taskId: 't-9',
-                body: 'Done.',
-            },
-        ]);
+        const sentAt = '2026-01-01T00:00:00Z';
+        const nowMs = Date.parse(sentAt) + 1000;
+        const text = formatInboxMessages(
+            [
+                {
+                    id: 'id-1',
+                    seq: 3,
+                    from: 'parent',
+                    to: 'me',
+                    at: sentAt,
+                    type: 'report',
+                    taskId: 't-9',
+                    body: 'Done.',
+                },
+            ],
+            { nowMs }
+        );
         expect(text).toContain('[co-agent-mail #3 report from=parent task=t-9]');
         expect(text).toContain('Done.');
+    });
+
+    it('formatInboxMessages marks mail queued before the session and stale mail age', () => {
+        const sentAt = '2026-01-01T00:00:00Z';
+        const nowMs = Date.parse(sentAt) + 3 * 24 * 60 * 60 * 1000; // 3 days later
+        const base = {
+            id: 'id-1',
+            seq: 1,
+            from: 'parent',
+            to: 'me',
+            at: sentAt,
+            type: 'steer' as const,
+            body: 'Old news.',
+        };
+
+        const predates = formatInboxMessages([base], { nowMs, sessionStartedAt: nowMs - 1000 });
+        expect(predates).toContain('queued=3d before this session');
+
+        const sameSession = formatInboxMessages([base], {
+            nowMs,
+            sessionStartedAt: Date.parse(sentAt) - 1000,
+        });
+        expect(sameSession).toContain('queued=3d');
+        expect(sameSession).not.toContain('before this session');
+
+        const fresh = formatInboxMessages([base], { nowMs: Date.parse(sentAt) + 60_000 });
+        expect(fresh).not.toContain('queued=');
     });
 });

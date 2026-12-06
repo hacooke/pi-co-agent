@@ -302,6 +302,24 @@ describe('api inbox delivery', () => {
         expect(await collectMailForInjection(opts)).toBeUndefined();
     });
 
+    it('injection marks mail queued before this session', async () => {
+        process.env.HC_TERMINAL_ID = 't-me';
+        const backend = new HerdrBackend({ executor: herdrExecutor({ name: 'co-agent-me' }) });
+        await store.send('co-agent-me', {
+            from: 'parent',
+            type: 'steer',
+            body: 'old task mail',
+        });
+
+        const collected = await collectMailForInjection({
+            backend,
+            inboxStore: store,
+            sessionStartedAt: Date.now() + 60_000,
+        });
+        expect(collected?.mail).toContain('before this session');
+        expect(collected?.mail).toContain('old task mail');
+    });
+
     it('wait returns a state snapshot on success and on timeout', async () => {
         // Success path: wait ok, snapshot from hc get
         const okResult = await waitForCoAgent('t-addr', opts);

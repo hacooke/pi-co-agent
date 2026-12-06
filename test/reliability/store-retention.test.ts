@@ -76,6 +76,7 @@ describe('inbox retention and quarantine', () => {
         const store = new InboxStore(rootDir, {
             inboxTtlMs: 30 * DAY_MS,
             staleTtlMs: 90 * DAY_MS,
+            gcSweepIntervalMs: 0,
         });
         const sent = await store.send('agent-a', {
             from: 'parent',

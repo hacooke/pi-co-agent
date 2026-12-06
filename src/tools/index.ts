@@ -11,6 +11,7 @@ import {
     closeCoAgentTask,
     listCoAgentTerminals,
     getSelfSpawnRecord,
+    getSessionStartedAt,
     waitForCoAgent,
     interruptCoAgent,
     getCoAgentBackend,
@@ -463,7 +464,12 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                 content: [
                     {
                         type: 'text',
-                        text: `Received ${result.value.length} message(s):\n\n${formatInboxMessages(result.value)}`,
+                        text: `Received ${result.value.length} message(s):\n\n${formatInboxMessages(
+                            result.value,
+                            {
+                                sessionStartedAt: getSessionStartedAt(),
+                            }
+                        )}`,
                     },
                 ],
                 details: undefined,
