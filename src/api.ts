@@ -24,6 +24,15 @@ import {
     type SpawnParams,
     type TerminalInfo,
 } from './types.js';
+import {
+    CO_AGENT_DOORBELL,
+    createInboxStore,
+    formatInboxMessages,
+    InboxStore,
+    sanitizeInboxKey,
+    type InboxMessage,
+    type OutgoingInboxMessage,
+} from './inbox/index.js';
 
 /** Thinking level values matching pi CLI */
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -95,6 +104,8 @@ export interface ApiOpts {
     backend?: CoAgentBackend;
     /** Working directory default for spawn (overrides resolved config) */
     defaultCwd?: string;
+    /** Use a specific inbox store instead of the module default (DI/tests) */
+    inboxStore?: InboxStore;
 }
 
 /** Result of getCoAgentStatus: raw label value plus parsed JSON when applicable */
@@ -108,9 +119,13 @@ export interface CoAgentStatus {
 /** Scope for listCoAgentTerminals */
 export type ListScope = 'all' | 'co-agents' | 'children';
 
+/** Result of messageCoAgentTask: which plane carried the message */
+export type MessageDelivery = 'inbox' | 'direct';
+
 /** Internal backend instance for the extension */
 let coAgentBackend: ReturnType<typeof createBackend> | null = null;
 let resolvedConfig: ResolvedCoAgentConfig | null = null;
+let inboxStorePromise: Promise<InboxStore> | null = null;
 
 /**
  * Initialize the co-agent API.
@@ -146,6 +161,145 @@ export function getResolvedCoAgentConfig(): ResolvedCoAgentConfig {
         throw new Error('coAgentApi not initialized. Call initCoAgentApi() first.');
     }
     return resolvedConfig;
+}
+
+/**
+ * One-line envelope prepended to legacy direct-send inter-agent messages,
+ * identifying sender and time. Inbox-delivered messages carry the same
+ * information as structured fields instead.
+ */
+function messageEnvelope(fromAddr: string): string {
+    return `[co-agent-msg at=${new Date().toISOString()} from=${fromAddr}]\n`;
+}
+
+/**
+ * Get the inbox store (module default, created lazily from resolved config).
+ * Throws if initCoAgentApi hasn't been called.
+ */
+export async function getInboxStore(opts?: ApiOpts): Promise<InboxStore> {
+    if (opts?.inboxStore) return opts.inboxStore;
+    if (!resolvedConfig) {
+        throw new Error('coAgentApi not initialized. Call initCoAgentApi() first.');
+    }
+    if (!inboxStorePromise) {
+        const configuredStateDir = resolvedConfig.stateDir;
+        inboxStorePromise = createInboxStore(configuredStateDir);
+    }
+    return inboxStorePromise;
+}
+
+/**
+ * Inbox key for a terminal, derived deterministically from getTerminal output
+ * (no backend-specific metadata needed):
+ * 1. co-agent-prefixed terminal name (spawned agents)
+ * 2. otherwise `inbox-<address>` (unnamed/named user terminals)
+ *
+ * Naming assumption: herdr uniquifies colliding spawn names with numeric
+ * suffixes (`co-agent-dev-2`), so a relaunched logical agent may land on a
+ * different key while old mail lingers under the previous one. Normal flow
+ * covers this: close_co_agent purges the closed key, and mail sent to a
+ * not-yet-restarted name is rare. Remote terminals (addressed `machine/t7` in
+ * herdr) must never use the inbox plane — the state root is machine-local
+ * (see paths.ts); messageCoAgentTask routes them to direct injection.
+ */
+export function inboxKeyOf(terminalAddress: string, terminalName?: string): string {
+    if (terminalName?.startsWith(CO_AGENT_NAME_PREFIX)) {
+        return sanitizeInboxKey(terminalName);
+    }
+    return sanitizeInboxKey(`inbox-${terminalAddress}`);
+}
+
+/**
+ * Whether a backend address refers to a terminal on another machine.
+ * herdr addresses remote terminals as `machine/t7`; the inbox state root is
+ * machine-local, so a remote target can never drain our store — such targets
+ * always take the direct-injection plane. Update per backend if remote
+ * addressing changes.
+ */
+export function isRemoteTarget(backendId: string): boolean {
+    return backendId.includes('/');
+}
+
+/** Resolved-and-cached inbox key of this process's terminal (one hc get max) */
+let selfInboxKeyCache: { address: string; key: string } | undefined;
+
+/**
+ * Inbox key of this process's terminal, resolved lazily (one `hc get` per
+ * process/address) and cached. Undefined when not running inside a backend
+ * terminal.
+ */
+export async function resolveSelfInboxKey(opts?: ApiOpts): Promise<string | undefined> {
+    const selfAddr = getSelfBackendId();
+    if (!selfAddr) return undefined;
+    if (selfInboxKeyCache?.address === selfAddr) return selfInboxKeyCache.key;
+    const info = await resolveBackend(opts).getTerminal({ backendId: selfAddr, status: 'running' });
+    if (!info.ok) return undefined;
+    const key = inboxKeyOf(info.value.address, info.value.name);
+    selfInboxKeyCache = { address: selfAddr, key };
+    return key;
+}
+
+/**
+ * Collect this session's pending mail as one formatted block for injection.
+ * Returns undefined when there is nothing to inject: not in a backend
+ * terminal, no registered inbox, or inbox empty. This is the single decision
+ * point shared by the doorbell and turn-end injection hooks (tested at the
+ * API level; the extension hooks stay thin wiring).
+ */
+export async function collectMailForInjection(opts?: ApiOpts): Promise<string | undefined> {
+    const key = await resolveSelfInboxKey(opts);
+    if (!key) return undefined;
+    let store: InboxStore;
+    try {
+        store = await getInboxStore(opts);
+    } catch {
+        return undefined;
+    }
+    if (!(await store.hasInbox(key))) return undefined;
+    const messages = await store.drain(key);
+    if (messages.length === 0) return undefined;
+    return formatInboxMessages(messages);
+}
+
+/**
+ * Register this terminal to receive inbox mail: creates the inbox directories
+ * and returns the key. Spawned co-agents get their inbox from the spawning
+ * parent (see spawnCoAgentTask); standalone agents opt in with this.
+ * Requires running inside a herdr terminal.
+ */
+export async function registerCoAgentSelf(opts?: ApiOpts): Promise<CoAgentResult<{ key: string }>> {
+    const key = await resolveSelfInboxKey(opts);
+    if (!key) {
+        return err('register_co_agent requires running inside a herdr terminal (HC_TERMINAL_ID)');
+    }
+    const store = await getInboxStore(opts);
+    await store.ensureInbox(key);
+    return ok({ key });
+}
+
+/**
+ * Drain this terminal's inbox (consume all pending messages, in seq order).
+ * Errors when this process is not in a backend terminal or has no registered
+ * inbox (register_co_agent / spawning a co-agent creates one).
+ */
+export async function drainCoAgentInbox(opts?: ApiOpts): Promise<CoAgentResult<InboxMessage[]>> {
+    const key = await resolveSelfInboxKey(opts);
+    if (!key) {
+        return err('Not running inside a backend terminal (HC_TERMINAL_ID); no inbox to drain.');
+    }
+    const store = await getInboxStore(opts);
+    if (!(await store.hasInbox(key))) {
+        return err(
+            'No inbox registered for this terminal. Run register_co_agent (or spawn a co-agent) to receive mail.'
+        );
+    }
+    return ok(await store.drain(key));
+}
+
+/** Remove an agent's entire inbox state (used when closing a co-agent) */
+export async function purgeCoAgentInbox(key: string, opts?: ApiOpts): Promise<void> {
+    const store = await getInboxStore(opts);
+    await store.purge(key);
 }
 
 /** Resolve which backend to use for a task call */
@@ -239,22 +393,91 @@ export async function spawnCoAgentTask(
         backendOptions: params.backendOptions,
         labels,
     };
-    return backend.spawn(spawnParams, buildHarnessCommand(params));
+    // A bare-harness child has no co-agent extension, so it cannot drain mail:
+    // stamp the label so senders fall back to direct injection.
+    if (params.bareHarness) {
+        spawnParams.labels = { ...spawnParams.labels, [CO_AGENT_LABELS.BARE]: '1' };
+    }
+    const result = await backend.spawn(spawnParams, buildHarnessCommand(params));
+    // A successful spawn wires up both sides of the inbox: the child's inbox
+    // (created before the child can drain, so early parent messages are never
+    // lost to the direct fallback) and this terminal's own inbox, since from
+    // now on children may report back. Both best-effort; direct-send fallback
+    // still works if the store is unavailable.
+    if (result.ok) {
+        try {
+            const store = await getInboxStore(opts);
+            if (result.value.terminalName) {
+                await store.ensureInbox(
+                    inboxKeyOf(result.value.backendId, result.value.terminalName)
+                );
+            }
+            const selfKey = await resolveSelfInboxKey(opts);
+            if (selfKey) await store.ensureInbox(selfKey);
+        } catch {
+            // Best-effort; direct-send fallback still works
+        }
+    }
+    return result;
 }
 
 /**
- * Send a message to a running co-agent.
+ * Send a message to a co-agent.
+ *
+ * Durable plane by default: writes a sequenced message to the target's inbox
+ * (keyed by terminal name) and rings the doorbell (one-line hc send ping).
+ * The target's extension drains the inbox at turn end or on the doorbell.
+ *
+ * Falls back to legacy direct injection (hc send with envelope) when the
+ * target has no inbox: not found, bare harness (co-agent.bare label), never
+ * registered, remote (machine/t7 — inbox root is machine-local), or no usable
+ * state root.
  */
 export async function messageCoAgentTask(
     params: MessageCoAgentParams,
     opts?: ApiOpts
-): Promise<CoAgentResult<void>> {
+): Promise<CoAgentResult<MessageDelivery>> {
     const backend = resolveBackend(opts);
-    const handle: CoAgentHandle = {
-        backendId: params.backendId,
-        status: 'running',
-    };
-    return backend.sendPrompt(handle, params.prompt);
+    const handle: CoAgentHandle = { backendId: params.backendId, status: 'running' };
+
+    const info = await backend.getTerminal(handle);
+    // Remote targets (`machine/t7` in herdr) can never drain our machine-local
+    // inbox root — route them straight to the direct plane.
+    const targetIsRemote = isRemoteTarget(params.backendId);
+    const inboxKey =
+        info.ok && !targetIsRemote ? inboxKeyOf(info.value.address, info.value.name) : undefined;
+    const isBare = info.ok && info.value.labels?.[CO_AGENT_LABELS.BARE] === '1';
+    let store: InboxStore | undefined;
+    try {
+        store = await getInboxStore(opts);
+    } catch {
+        store = undefined;
+    }
+
+    if (store && inboxKey && !isBare && (await store.hasInbox(inboxKey))) {
+        const outgoing: OutgoingInboxMessage = {
+            from: getSelfBackendId() ?? 'external',
+            type: 'steer',
+            body: params.prompt,
+        };
+        await store.send(inboxKey, outgoing);
+        // Unconditional doorbell: idempotent ping, intercepted by the target's
+        // input handler. Never raced past regardless of the target's state.
+        const doorbell = await backend.sendPrompt(handle, CO_AGENT_DOORBELL);
+        if (!doorbell.ok) {
+            return err(
+                `Message stored in ${inboxKey}'s inbox but doorbell failed (agent may not wake until its next turn ends): ${doorbell.error}`
+            );
+        }
+        return ok('inbox');
+    }
+
+    // Fallback plane: direct text injection with envelope
+    const selfAddr = getSelfBackendId();
+    const prompt = selfAddr ? messageEnvelope(selfAddr) + params.prompt : params.prompt;
+    const sent = await backend.sendPrompt(handle, prompt);
+    if (!sent.ok) return sent;
+    return ok('direct');
 }
 
 /**
@@ -271,6 +494,12 @@ export async function closeCoAgentTask(
         status: 'running',
     };
 
+    // Capture the inbox key before the kill: it keys the inbox to purge
+    const infoBeforeKill = await backend.getTerminal(handle);
+    const closedInboxKey = infoBeforeKill.ok
+        ? inboxKeyOf(infoBeforeKill.value.address, infoBeforeKill.value.name)
+        : undefined;
+
     const killResult = await backend.kill(handle);
     if (!killResult.ok) {
         return killResult;
@@ -280,6 +509,15 @@ export async function closeCoAgentTask(
     const finalIdentityResult = await backend.getIdentity(handle);
     if (!finalIdentityResult.ok) {
         return finalIdentityResult;
+    }
+
+    // Purge the closed agent's inbox state (pending + acked)
+    if (closedInboxKey) {
+        try {
+            await purgeCoAgentInbox(closedInboxKey, opts);
+        } catch {
+            // Non-fatal: the terminal is dead either way
+        }
     }
 
     let content: string | undefined;
@@ -420,4 +658,6 @@ export async function waitForCoAgent(
 
 /** Re-export types for convenience */
 export type { CoAgentHandle, CoAgentResult, CoAgentBackend } from './types.js';
+export type { InboxMessage } from './inbox/index.js';
 export { CO_AGENT_LABELS, CO_AGENT_NAME_PREFIX } from './types.js';
+export { CO_AGENT_DOORBELL } from './inbox/index.js';

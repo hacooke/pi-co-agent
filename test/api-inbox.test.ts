@@ -1,0 +1,263 @@
+/**
+ * Tests for inbox-plane message delivery: durable send + doorbell, fallback to
+ * direct injection, registration, drain, and close-time purge.
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+    initCoAgentApi,
+    messageCoAgentTask,
+    registerCoAgentSelf,
+    drainCoAgentInbox,
+    collectMailForInjection,
+    spawnCoAgentTask,
+    closeCoAgentTask,
+    CO_AGENT_DOORBELL,
+    type ApiOpts,
+} from 'pi-co-agent/api.js';
+import { InboxStore } from 'pi-co-agent/inbox/index.js';
+import { HerdrBackend } from 'pi-co-agent/backends/herdr/index.js';
+import type { CommandExecutor } from 'pi-co-agent/backends/command-executor.js';
+
+describe('api inbox delivery', () => {
+    const originalEnv = { ...process.env };
+    let stateDir: string;
+    let captured: string[][];
+    let opts: ApiOpts;
+    let store: InboxStore;
+
+    /** Terminal with a name and optional labels; answers get/kill/wait/send */
+    function herdrExecutor(terminal: {
+        name: string;
+        labels?: Record<string, string>;
+    }): CommandExecutor {
+        return async args => {
+            captured.push(args);
+            const cmd = args[1] ?? '';
+            if (cmd === 'get') {
+                return {
+                    stdout: JSON.stringify({
+                        address: args[2],
+                        name: terminal.name,
+                        state: 'live',
+                        labels: terminal.labels ?? {},
+                    }),
+                    stderr: '',
+                    exitCode: 0,
+                };
+            }
+            if (cmd === 'ls') {
+                return { stdout: JSON.stringify({ terminals: [] }), stderr: '', exitCode: 0 };
+            }
+            return { stdout: '', stderr: '', exitCode: 0 };
+        };
+    }
+
+    beforeEach(async () => {
+        for (const key of Object.keys(originalEnv)) {
+            if (key.startsWith('PI_CO_AGENT_') || key === 'HC_TERMINAL_ID') {
+                delete process.env[key];
+            }
+        }
+        stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'co-agent-api-inbox-'));
+        process.env.PI_CO_AGENT_STATE_DIR = stateDir;
+        captured = [];
+        store = new InboxStore(stateDir);
+        opts = {
+            backend: new HerdrBackend({ executor: herdrExecutor({ name: 'co-agent-dev' }) }),
+            inboxStore: store,
+        };
+        initCoAgentApi({ backend: 'herdr' });
+    });
+
+    afterEach(async () => {
+        process.env = originalEnv;
+        await fs.rm(stateDir, { recursive: true, force: true });
+    });
+
+    it('registered target: message goes to inbox + doorbell ping only', async () => {
+        await store.ensureInbox('co-agent-dev');
+
+        const result = await messageCoAgentTask({ backendId: 't-addr', prompt: 'hello' }, opts);
+
+        expect(result.ok).toBe(true);
+        if (result.ok) expect(result.value).toBe('inbox');
+
+        const pending = await store.drain('co-agent-dev');
+        expect(pending).toHaveLength(1);
+        expect(pending[0]!.body).toBe('hello');
+        expect(pending[0]!.from).toBe('external');
+        expect(pending[0]!.type).toBe('steer');
+
+        const sends = captured.filter(c => c[1] === 'send');
+        expect(sends).toHaveLength(1);
+        expect(sends[0]![3]).toBe(CO_AGENT_DOORBELL);
+    });
+
+    it('bare target (co-agent.bare label): falls back to direct injection', async () => {
+        opts = {
+            ...opts,
+            backend: new HerdrBackend({
+                executor: herdrExecutor({ name: 'co-agent-dev', labels: { 'co-agent.bare': '1' } }),
+            }),
+        };
+
+        const result = await messageCoAgentTask({ backendId: 't-addr', prompt: 'hello' }, opts);
+
+        expect(result.ok).toBe(true);
+        if (result.ok) expect(result.value).toBe('direct');
+        expect(await store.pendingCount('co-agent-dev')).toBe(0);
+        const sends = captured.filter(c => c[1] === 'send');
+        expect(sends).toHaveLength(1);
+        expect(sends[0]![3]).toBe('hello');
+    });
+
+    it('unregistered target: falls back to direct injection', async () => {
+        const result = await messageCoAgentTask({ backendId: 't-addr', prompt: 'hello' }, opts);
+        expect(result.ok).toBe(true);
+        if (result.ok) expect(result.value).toBe('direct');
+        expect(await store.pendingCount('co-agent-dev')).toBe(0);
+    });
+
+    it('register + drain round-trips through the API', async () => {
+        process.env.HC_TERMINAL_ID = 'self-addr';
+        opts = {
+            backend: new HerdrBackend({ executor: herdrExecutor({ name: 'co-agent-me' }) }),
+            inboxStore: store,
+        };
+
+        const registration = await registerCoAgentSelf(opts);
+        expect(registration.ok).toBe(true);
+        expect(await store.hasInbox('co-agent-me')).toBe(true);
+
+        await store.send('co-agent-me', { from: 'p', type: 'report', body: 'done', taskId: 't1' });
+        const drained = await drainCoAgentInbox(opts);
+        expect(drained.ok).toBe(true);
+        if (drained.ok) {
+            expect(drained.value).toHaveLength(1);
+            expect(await collectMailForInjection(opts)).toBeUndefined(); // already consumed
+        }
+        expect(await store.pendingCount('co-agent-me')).toBe(0);
+    });
+
+    it('unnamed terminals register under a deterministic address-derived key', async () => {
+        process.env.HC_TERMINAL_ID = 't76';
+        opts = {
+            backend: new HerdrBackend({ executor: herdrExecutor({ name: '' }) }),
+            inboxStore: store,
+        };
+
+        const registration = await registerCoAgentSelf(opts);
+        expect(registration.ok).toBe(true);
+        if (registration.ok) expect(registration.value.key).toBe('inbox-t76');
+        expect(await store.hasInbox('inbox-t76')).toBe(true);
+
+        // No label written: key is derivable by any sender from getTerminal
+        expect(captured.filter(c => c[1] === 'label')).toHaveLength(0);
+
+        // A sender resolves the same target key without any metadata
+        const sent = await messageCoAgentTask({ backendId: 't76', prompt: 'hi parent' }, opts);
+        expect(sent.ok).toBe(true);
+        if (sent.ok) expect(sent.value).toBe('inbox');
+        expect(await store.pendingCount('inbox-t76')).toBe(1);
+    });
+
+    it('closeCoAgentTask purges the closed agent inbox', async () => {
+        await store.ensureInbox('co-agent-dev');
+        await store.send('co-agent-dev', { from: 'p', type: 'task', body: 'work' });
+
+        await closeCoAgentTask({ backendId: 't-addr' }, opts);
+
+        expect(await store.hasInbox('co-agent-dev')).toBe(false);
+    });
+
+    it('remote targets (machine/t7) skip the inbox plane and inject directly', async () => {
+        await store.ensureInbox('co-agent-dev');
+
+        const result = await messageCoAgentTask(
+            { backendId: 'machine/t-remote', prompt: 'hello remote' },
+            opts
+        );
+
+        expect(result.ok).toBe(true);
+        if (result.ok) expect(result.value).toBe('direct');
+        const sends = captured.filter(c => c[1] === 'send');
+        expect(sends).toHaveLength(1);
+        expect(sends[0]![2]).toBe('machine/t-remote');
+    });
+
+    it('collectMailForInjection: none without inbox, formatted block with mail', async () => {
+        process.env.HC_TERMINAL_ID = 'self-addr';
+        opts = {
+            backend: new HerdrBackend({ executor: herdrExecutor({ name: 'co-agent-me' }) }),
+            inboxStore: store,
+        };
+
+        // No inbox yet: nothing to inject (opt-in gate)
+        expect(await collectMailForInjection(opts)).toBeUndefined();
+
+        await store.ensureInbox('co-agent-me');
+        expect(await collectMailForInjection(opts)).toBeUndefined(); // registered but empty
+
+        await store.send('co-agent-me', { from: 'p', type: 'report', body: 'all done' });
+        const mail = await collectMailForInjection(opts);
+        expect(mail).toContain('[co-agent-mail #1 report from=p]');
+        expect(mail).toContain('all done');
+
+        // Consumed: second call injects nothing
+        expect(await collectMailForInjection(opts)).toBeUndefined();
+    });
+
+    it('spawnCoAgentTask pre-creates the child inbox and the parent inbox', async () => {
+        process.env.HC_TERMINAL_ID = 't76';
+        opts = {
+            backend: new HerdrBackend({
+                executor: async args => {
+                    captured.push(args);
+                    const cmd = args[1] ?? '';
+                    if (cmd === 'run') {
+                        return {
+                            stdout: JSON.stringify({ address: 't-child', agent: 'w-1' }),
+                            stderr: '',
+                            exitCode: 0,
+                        };
+                    }
+                    if (cmd === 'ls') {
+                        return {
+                            stdout: JSON.stringify({ terminals: [], machines: [] }),
+                            stderr: '',
+                            exitCode: 0,
+                        };
+                    }
+                    if (cmd === 'get') {
+                        return {
+                            stdout: JSON.stringify({
+                                address: args[2],
+                                name: args[2] === 't-child' ? 'co-agent-dev' : '',
+                                state: 'live',
+                            }),
+                            stderr: '',
+                            exitCode: 0,
+                        };
+                    }
+                    return { stdout: '', stderr: '', exitCode: 0 };
+                },
+            }),
+            inboxStore: store,
+        };
+
+        const spawned = await spawnCoAgentTask(
+            { name: 'dev', prompt: 'Do the task', directory: '/tmp' },
+            opts
+        );
+        expect(spawned.ok).toBe(true);
+
+        // Child inbox pre-created (key from spawn-time terminal name),
+        // parent inbox too (self registration is implicit on first spawn)
+        expect(await store.hasInbox('co-agent-dev')).toBe(true);
+        expect(await store.hasInbox('inbox-t76')).toBe(true);
+    });
+});

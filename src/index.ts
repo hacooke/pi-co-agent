@@ -32,5 +32,8 @@ export { registerCoAgentTools } from './tools/index.js';
 // Config loading (usable by processes external to Pi)
 export * from './config.js';
 
+// Durable inbox plane
+export * from './inbox/index.js';
+
 // High-level API for other extensions
 export * from './api.js';

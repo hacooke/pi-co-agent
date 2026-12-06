@@ -17,24 +17,20 @@ import {
     interruptCoAgent,
     getCoAgentBackend,
     getSelfBackendId,
+    registerCoAgentSelf,
+    drainCoAgentInbox,
     type SpawnCoAgentParams,
     type MessageCoAgentParams,
     type CloseCoAgentParams,
 } from '../api.js';
 import { CO_AGENT_LABELS, type CoAgentHandle } from '../types.js';
+import { formatInboxMessages } from '../inbox/index.js';
 
 /** Common details shape for all co-agent tools */
 interface CoAgentToolDetails {
     error?: string | undefined;
     identity?: CoAgentHandle | undefined;
     content?: string | undefined;
-}
-
-/**
- * One-line envelope prepended to inter-agent messages, identifying sender and time.
- */
-function messageEnvelope(fromAddr: string): string {
-    return `[co-agent-msg at=${new Date().toISOString()} from=${fromAddr}]\n`;
 }
 
 /**
@@ -93,7 +89,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         execute: async (_toolCallId, params) => {
             const selfAddr = getSelfBackendId();
             const prompt_prefix = selfAddr
-                ? 'You are a co-agent. When your task is complete, report your results to your parent via message_co_agent_parent. Publish progress updates with set_co_agent_status.\n'
+                ? 'You are a co-agent. Messages from your parent arrive in your durable inbox and are injected automatically between your turns; an inbound [co-agent-mail] ping means mail is waiting. When your task is complete, report your results to your parent via message_co_agent_parent. Publish progress updates with set_co_agent_status.\n'
                 : '';
             params.prompt = prompt_prefix + params.prompt;
             const result = await spawnCoAgentTask(params as SpawnCoAgentParams);
@@ -128,16 +124,13 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
     pi.registerTool({
         name: 'message_co_agent',
         label: 'Message Co-Agent',
-        description: 'Send a message/prompt to a running co-agent',
+        description:
+            "Send a message/prompt to a co-agent. Delivered durably to the co-agent's inbox (survives restarts) with a doorbell ping; falls back to direct injection when the target has no inbox.",
         parameters: Type.Object({
             backendId: Type.String({ description: 'Terminal address of the co-agent' }),
             prompt: Type.String({ description: 'Message to send to the co-agent' }),
         }),
         execute: async (_toolCallId, params) => {
-            const selfAddr = getSelfBackendId();
-            if (selfAddr) {
-                params.prompt = messageEnvelope(selfAddr) + params.prompt;
-            }
             const result = await messageCoAgentTask(params as MessageCoAgentParams);
             if (!result.ok) {
                 return {
@@ -152,8 +145,15 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                     isError: true,
                 };
             }
+            const delivery =
+                result.value === 'inbox' ? 'durably via inbox' : 'directly via terminal injection';
             return {
-                content: [{ type: 'text', text: `Message sent to co-agent ${params.backendId}` }],
+                content: [
+                    {
+                        type: 'text',
+                        text: `Message sent to co-agent ${params.backendId} (${delivery}).`,
+                    },
+                ],
                 details: {
                     error: undefined,
                     identity: undefined,
@@ -242,10 +242,9 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                     isError: true,
                 };
             }
-            const envelope = messageEnvelope(selfAddr);
             const result = await messageCoAgentTask({
                 backendId: parentAddr,
-                prompt: envelope + params.prompt,
+                prompt: params.prompt,
             });
             if (!result.ok) {
                 return {
@@ -258,7 +257,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                 content: [
                     {
                         type: 'text',
-                        text: `Message sent to parent ${parentAddr} (delivered with a co-agent-msg envelope).`,
+                        text: `Message sent to parent ${parentAddr} (delivered ${result.value === 'inbox' ? 'durably via inbox' : 'directly via terminal injection'}).`,
                     },
                 ],
                 details: undefined,
@@ -425,6 +424,68 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                     (t.reason ? ` reason=${t.reason}` : '')
             );
             return { content: [{ type: 'text', text: lines.join('\n') }], details: undefined };
+        },
+    });
+
+    // Tool: drain_inbox
+    pi.registerTool({
+        name: 'drain_inbox',
+        label: 'Drain Inbox',
+        description:
+            'Consume all pending inbox messages addressed to this co-agent, oldest first. Mail is normally auto-injected between your turns; use this only to check for mail that arrived while you were already handling some, or when you suspect missed delivery. Draining consumes the messages permanently.',
+        parameters: Type.Object({}),
+        execute: async () => {
+            const result = await drainCoAgentInbox();
+            if (!result.ok) {
+                return {
+                    content: [{ type: 'text', text: `Failed to drain inbox: ${result.error}` }],
+                    details: undefined,
+                    isError: true,
+                };
+            }
+            if (result.value.length === 0) {
+                return {
+                    content: [{ type: 'text', text: 'Inbox empty - no pending messages.' }],
+                    details: undefined,
+                };
+            }
+            return {
+                content: [
+                    {
+                        type: 'text',
+                        text: `Received ${result.value.length} message(s):\n\n${formatInboxMessages(result.value)}`,
+                    },
+                ],
+                details: undefined,
+            };
+        },
+    });
+
+    // Tool: register_co_agent
+    pi.registerTool({
+        name: 'register_co_agent',
+        label: 'Register Co-Agent',
+        description:
+            'Enable this terminal to receive co-agent inbox messages. Spawned co-agents are registered automatically; use this to opt in when this session receives messages from other co-agents but has not spawned any itself.',
+        parameters: Type.Object({}),
+        execute: async () => {
+            const result = await registerCoAgentSelf();
+            if (!result.ok) {
+                return {
+                    content: [{ type: 'text', text: `Failed to register: ${result.error}` }],
+                    details: undefined,
+                    isError: true,
+                };
+            }
+            return {
+                content: [
+                    {
+                        type: 'text',
+                        text: `Registered as co-agent "${result.value.key}". Inbound messages will be auto-injected between turns; other agents can send to this terminal's name.`,
+                    },
+                ],
+                details: undefined,
+            };
         },
     });
 }

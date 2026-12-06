@@ -1,0 +1,254 @@
+/**
+ * Durable inbox store: one directory per co-agent, sequenced message files,
+ * consume-on-drain semantics. All writes are atomic (temp + rename); reads
+ * consume via rename into `acked/`, so the filesystem is the single source
+ * of truth for read/unread state.
+ */
+
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import type { InboxMessage, OutgoingInboxMessage } from './types.js';
+
+/** Delete acked messages older than this */
+const DEFAULT_ACKED_TTL_MS = 24 * 60 * 60 * 1000;
+/** Keep at most this many acked messages per agent (debugging residue) */
+const DEFAULT_ACKED_MAX_FILES = 200;
+/** Zero-padding width for seq in filenames (lexicographic == numeric order) */
+const SEQ_PAD_WIDTH = 12;
+/** Counter file holding the highest issued seq hint per agent */
+const SEQ_FILE = '.seq';
+
+export interface InboxStoreOptions {
+    /** Acked retention window in ms (default 24h) */
+    ackedTtlMs?: number;
+    /** Max acked files retained per agent (default 200) */
+    ackedMaxFiles?: number;
+}
+
+/** Validate a parsed message well enough to hand to a consumer */
+function isValidMessage(value: unknown): value is InboxMessage {
+    if (typeof value !== 'object' || value === null) return false;
+    const msg = value as Record<string, unknown>;
+    return (
+        typeof msg.id === 'string' &&
+        typeof msg.seq === 'number' &&
+        typeof msg.from === 'string' &&
+        typeof msg.to === 'string' &&
+        typeof msg.at === 'string' &&
+        typeof msg.body === 'string' &&
+        typeof msg.type === 'string'
+    );
+}
+
+/** Restrict keys to a filesystem-safe subset (terminal names already satisfy this) */
+export function sanitizeInboxKey(key: string): string {
+    const sanitized = key.replace(/[^a-zA-Z0-9._-]/g, '-');
+    if (!sanitized || sanitized === '.' || sanitized === '..') {
+        throw new Error(`Invalid inbox key: ${JSON.stringify(key)}`);
+    }
+    return sanitized;
+}
+
+export class InboxStore {
+    constructor(
+        private readonly rootDir: string,
+        private readonly options: InboxStoreOptions = {}
+    ) {}
+
+    private agentDir(key: string): string {
+        return path.join(this.rootDir, sanitizeInboxKey(key));
+    }
+
+    private inboxDir(key: string): string {
+        return path.join(this.agentDir(key), 'inbox');
+    }
+
+    private ackedDir(key: string): string {
+        return path.join(this.agentDir(key), 'acked');
+    }
+
+    private seqFilePath(key: string): string {
+        return path.join(this.agentDir(key), SEQ_FILE);
+    }
+
+    private messageFileName(message: InboxMessage): string {
+        return `${String(message.seq).padStart(SEQ_PAD_WIDTH, '0')}-${message.id}.json`;
+    }
+
+    /** Whether this agent has an inbox directory (i.e. is registered to receive mail) */
+    async hasInbox(key: string): Promise<boolean> {
+        try {
+            await fs.access(this.inboxDir(key));
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    /** Create the inbox/acked directories for an agent (idempotent) */
+    async ensureInbox(key: string): Promise<void> {
+        await fs.mkdir(this.inboxDir(key), { recursive: true });
+        await fs.mkdir(this.ackedDir(key), { recursive: true });
+    }
+
+    /** Highest seq previously issued (hint only; EEXIST retries guard races) */
+    private async seqHint(key: string): Promise<number> {
+        try {
+            const raw = await fs.readFile(this.seqFilePath(key), 'utf8');
+            const parsed = Number.parseInt(raw, 10);
+            return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+        } catch {
+            return 0;
+        }
+    }
+
+    /**
+     * Append a message to an agent's inbox. The receiver assigns seq numbers.
+     * Seq uniqueness comes from claim files (`claim-<n>`, O_EXCL): concurrent
+     * senders race on the claim, colliders retry with the next seq. The claim
+     * is released once the message file is written, so a crash between claim
+     * and write can only strand a claim (GC'd as stale), never lose mail.
+     */
+    async send(to: string, partial: OutgoingInboxMessage): Promise<InboxMessage> {
+        await this.ensureInbox(to);
+        const message: InboxMessage = {
+            id: randomUUID(),
+            seq: 0,
+            to,
+            at: new Date().toISOString(),
+            ...partial,
+        };
+        const inboxDir = this.inboxDir(to);
+        let seq = (await this.seqHint(to)) + 1;
+        for (;;) {
+            message.seq = seq;
+            const claimPath = path.join(inboxDir, `claim-${seq}`);
+            try {
+                await fs.writeFile(claimPath, '', { flag: 'wx' });
+            } catch (error: unknown) {
+                if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+                    seq += 1;
+                    continue;
+                }
+                throw error;
+            }
+            // Hold the claim: write the message, release the claim, then hint
+            const file = path.join(inboxDir, this.messageFileName(message));
+            try {
+                await fs.writeFile(file, JSON.stringify(message, null, 2), 'utf8');
+                await fs.writeFile(this.seqFilePath(to), String(seq), 'utf8');
+            } finally {
+                await fs.rm(claimPath, { force: true }).catch(() => {});
+            }
+            return message;
+        }
+    }
+
+    /**
+     * Consume all pending messages: rename each file into acked/ first (atomic
+     * take: concurrent drains never double-deliver), then parse from acked.
+     * Malformed files stay in acked but are skipped. Returns in seq order.
+     */
+    async drain(key: string): Promise<InboxMessage[]> {
+        const dir = this.inboxDir(key);
+        let all: string[];
+        try {
+            all = await fs.readdir(dir);
+        } catch (error: unknown) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+            throw error;
+        }
+        const files = all.filter(f => f.endsWith('.json')).sort();
+        const ackedDir = this.ackedDir(key);
+        await fs.mkdir(ackedDir, { recursive: true });
+        const messages: InboxMessage[] = [];
+        for (const file of files) {
+            const source = path.join(dir, file);
+            const target = path.join(ackedDir, file);
+            try {
+                await fs.rename(source, target);
+            } catch (error: unknown) {
+                if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; // racing drain took it
+                throw error;
+            }
+            try {
+                const parsed = JSON.parse(await fs.readFile(target, 'utf8')) as unknown;
+                if (isValidMessage(parsed)) messages.push(parsed);
+            } catch {
+                // Malformed: consumed but not delivered
+            }
+        }
+        await this.gcStaleClaims(dir);
+        await this.gcAcked(key);
+        return messages;
+    }
+
+    /** Number of pending (undrained) messages */
+    async pendingCount(key: string): Promise<number> {
+        try {
+            const files = await fs.readdir(this.inboxDir(key));
+            return files.filter(f => f.endsWith('.json')).length;
+        } catch {
+            return 0;
+        }
+    }
+
+    /** Remove an agent's entire inbox state (pending + acked + counter) */
+    async purge(key: string): Promise<void> {
+        await fs.rm(this.agentDir(key), { recursive: true, force: true });
+    }
+
+    /** Delete abandoned claims (older than 60s) so they cannot block seq forever */
+    private async gcStaleClaims(inboxDir: string): Promise<void> {
+        let entries: string[];
+        try {
+            entries = (await fs.readdir(inboxDir)).filter(f => f.startsWith('claim-'));
+        } catch {
+            return;
+        }
+        const nowMs = Date.now();
+        for (const name of entries) {
+            try {
+                const stat = await fs.stat(path.join(inboxDir, name));
+                if (nowMs - stat.mtimeMs > 60_000) {
+                    await fs.rm(path.join(inboxDir, name), { force: true });
+                }
+            } catch {
+                // Claim released or removed concurrently
+            }
+        }
+    }
+
+    /** Enforce acked retention: drop stale files, then oldest beyond the cap */
+    private async gcAcked(key: string): Promise<void> {
+        const dir = this.ackedDir(key);
+        const ttlMs = this.options.ackedTtlMs ?? DEFAULT_ACKED_TTL_MS;
+        const maxFiles = this.options.ackedMaxFiles ?? DEFAULT_ACKED_MAX_FILES;
+        let entries: string[];
+        try {
+            entries = await fs.readdir(dir);
+        } catch {
+            return;
+        }
+        const nowMs = Date.now();
+        const stats = await Promise.all(
+            entries.map(async name => {
+                try {
+                    return { name, mtimeMs: (await fs.stat(path.join(dir, name))).mtimeMs };
+                } catch {
+                    return { name, mtimeMs: nowMs };
+                }
+            })
+        );
+        const stale = stats.filter(s => nowMs - s.mtimeMs > ttlMs).map(s => s.name);
+        const overflow = stats
+            .filter(s => nowMs - s.mtimeMs <= ttlMs)
+            .sort((a, b) => a.mtimeMs - b.mtimeMs)
+            .slice(0, Math.max(0, stats.length - stale.length - maxFiles))
+            .map(s => s.name);
+        for (const name of [...stale, ...overflow]) {
+            await fs.rm(path.join(dir, name), { force: true }).catch(() => {});
+        }
+    }
+}

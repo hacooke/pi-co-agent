@@ -113,6 +113,7 @@ export class HerdrBackend implements CoAgentBackend {
         return ok({
             backendId,
             workerId: workerId || undefined,
+            terminalName: nameResult.value,
             status: 'running',
             tab,
             tabName,

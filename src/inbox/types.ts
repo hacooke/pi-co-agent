@@ -1,0 +1,35 @@
+/**
+ * Inbox message types for durable inter-agent messaging.
+ */
+
+/** Message kinds carried by the inbox plane */
+export type InboxMessageType = 'task' | 'steer' | 'report' | 'control';
+
+/** A single durable inbox message */
+export interface InboxMessage {
+    /** Unique message id (UUID) */
+    id: string;
+    /** Receiver-assigned monotonic sequence number (ordering + duplicate detection) */
+    seq: number;
+    /** Sender terminal address (reply routing) */
+    from: string;
+    /** Receiver inbox key (co-agent terminal name) */
+    to: string;
+    /** ISO8601 creation timestamp */
+    at: string;
+    /** Message kind */
+    type: InboxMessageType;
+    /** Optional correlation id tying the message to a spawned task */
+    taskId?: string;
+    /** Optional id of the message this one answers */
+    replyTo?: string;
+    /** Message content */
+    body: string;
+}
+
+/** Fields a sender provides; id/seq/to/at are assigned by the store */
+export type OutgoingInboxMessage = Pick<InboxMessage, 'from' | 'type' | 'body'> &
+    Partial<Pick<InboxMessage, 'taskId' | 'replyTo'>>;
+
+/** One-line doorbell ping sent through the typed plane to wake an idle receiver */
+export const CO_AGENT_DOORBELL = '[co-agent-mail]';

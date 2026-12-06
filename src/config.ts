@@ -21,6 +21,9 @@ export interface CoAgentConfig {
     defaultEnv?: Record<string, string>;
     /** Backend-specific options */
     backendOptions?: Record<string, unknown>;
+    /** Inbox state root override (default: one flat root at $XDG_STATE_HOME/pi-co-agent,
+     * shared by all projects — see src/inbox/paths.ts for why there is no per-project scoping) */
+    stateDir?: string;
 }
 
 /** Default config file locations - project local first, then global */
@@ -68,6 +71,7 @@ function envConfig(): Partial<CoAgentConfig> {
             config.backendOptions = JSON.parse(process.env.PI_CO_AGENT_BACKEND_OPTIONS);
         } catch {}
     }
+    if (process.env.PI_CO_AGENT_STATE_DIR) config.stateDir = process.env.PI_CO_AGENT_STATE_DIR;
     return config;
 }
 
@@ -81,6 +85,7 @@ export function loadCoAgentConfig(): CoAgentConfig {
         if (layer.defaultCwd !== undefined) merged.defaultCwd = layer.defaultCwd;
         if (layer.defaultEnv !== undefined) merged.defaultEnv = layer.defaultEnv;
         if (layer.backendOptions !== undefined) merged.backendOptions = layer.backendOptions;
+        if (layer.stateDir !== undefined) merged.stateDir = layer.stateDir;
     }
     return merged;
 }
@@ -92,6 +97,8 @@ export interface ResolvedCoAgentConfig {
     defaultCwd: string;
     defaultEnv: Record<string, string>;
     backendOptions: Record<string, unknown>;
+    /** Inbox state root override, undefined = XDG default */
+    stateDir?: string | undefined;
 }
 
 export function resolveCoAgentConfig(
@@ -103,5 +110,6 @@ export function resolveCoAgentConfig(
         defaultCwd: config.defaultCwd ?? process.cwd(),
         defaultEnv: config.defaultEnv ?? {},
         backendOptions: config.backendOptions ?? {},
+        stateDir: config.stateDir,
     };
 }

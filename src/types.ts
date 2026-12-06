@@ -28,6 +28,8 @@ export const CO_AGENT_LABELS = {
     PARENT: 'co-agent.parent',
     /** Last reported status (string or JSON) */
     STATUS: 'co-agent.status',
+    /** Marks a terminal as spawned without the co-agent extension (cannot drain an inbox) */
+    BARE: 'co-agent.bare',
 } as const;
 
 /** Name prefix given to every spawned co-agent terminal (portable across backends) */
@@ -116,6 +118,8 @@ export interface CoAgentHandle {
     backendId: string;
     /** Backend-specific worker/agent identifier */
     workerId?: string | undefined;
+    /** Backend terminal name (e.g. `co-agent-dev`), when known at spawn */
+    terminalName?: string | undefined;
     /** Current status */
     status: 'running' | 'finished' | 'killed' | 'unknown' | 'not_found';
 }
