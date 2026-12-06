@@ -2,13 +2,16 @@
  * pi-co-agent Pi extension.
  *
  * Thin wiring only: all inbox decision logic (registered? drain → format?)
- * lives in `collectMailForInjection` (src/api.ts) and is covered at the API
- * level. The hooks here just translate pi extension events onto it.
+ * lives in `collectMailForInjection` and the nudge decision in
+ * `shouldNudgeQuietRun` (src/api.ts), covered at the API level. The hooks here
+ * translate pi extension events onto them.
  *
- * - `agent_before_settle`: after each run, inject drained mail as a custom
- *   message and request one continuation turn.
+ * - `agent_before_settle`: after each run, inject drained mail (guarded
+ *   continuation); inject a delivery-assurance nudge after a quiet run of a
+ *   spawned co-agent (bounded). Requested continuations keep pi busy, so the
+ *   parent's `hc wait` should not observe a transient idle during nudges.
  * - `input`: intercept doorbell pings (`[co-agent-mail]`) so they never reach
- *   the LLM; inject the real messages instead (wakes idle agents; no-ops
+ *   the LLM; inject the real messages instead (wakes idle agents, no-ops
  *   mid-turn where the settle hook covers delivery).
  */
 
@@ -17,13 +20,31 @@ import {
     initCoAgentApi,
     registerCoAgentTools,
     collectMailForInjection,
+    getCoAgentTerminal,
+    getSelfBackendId,
+    shouldNudgeQuietRun,
     CO_AGENT_DOORBELL,
+    CO_AGENT_NUDGE,
 } from '../index.js';
+import { CO_AGENT_LABELS } from '../types.js';
 
 /** Custom message type used for injected inbox mail */
 const MAIL_CUSTOM_TYPE = 'co-agent-mail';
 
+/** Tools whose use counts as co-agent communication activity */
+const CO_AGENT_TOOL_NAMES = new Set([
+    'message_co_agent',
+    'message_co_agent_parent',
+    'set_co_agent_status',
+    'drain_inbox',
+]);
+
 export default function (pi: ExtensionAPI) {
+    // Session-scoped nudge bookkeeping
+    let coAgentToolUsedSinceLastSettle = false;
+    let quietRunNudgesSent = 0;
+    let selfIsSpawnedCoAgent: boolean | undefined;
+
     // Initialize the high-level API and register tools on session start.
     // Config is read from config files / env vars (see src/config.ts), not Pi settings,
     // so the same config sources work for processes external to Pi.
@@ -32,6 +53,30 @@ export default function (pi: ExtensionAPI) {
         initCoAgentApi();
         registerCoAgentTools(pi);
     });
+
+    // Co-agent tool use resets the quiet-run streak
+    pi.on('tool_call', async event => {
+        if (CO_AGENT_TOOL_NAMES.has(event.toolName)) {
+            coAgentToolUsedSinceLastSettle = true;
+            quietRunNudgesSent = 0;
+        }
+    });
+
+    /** Spawned co-agent with a known parent? Resolved lazily, cached. */
+    async function detectSpawnedCoAgent(): Promise<boolean> {
+        if (selfIsSpawnedCoAgent !== undefined) return selfIsSpawnedCoAgent;
+        const selfAddr = getSelfBackendId();
+        if (!selfAddr) {
+            selfIsSpawnedCoAgent = false;
+            return false;
+        }
+        const self = await getCoAgentTerminal(selfAddr);
+        selfIsSpawnedCoAgent =
+            self.ok &&
+            self.value.labels?.[CO_AGENT_LABELS.MANAGED] === '1' &&
+            !!self.value.labels?.[CO_AGENT_LABELS.PARENT];
+        return selfIsSpawnedCoAgent;
+    }
 
     // Doorbell interception: the ping never reaches the LLM; real mail is
     // drained and injected instead. Unconditional doorbells make this race-free.
@@ -53,21 +98,51 @@ export default function (pi: ExtensionAPI) {
         return { action: 'handled' };
     });
 
-    // Turn-end auto-drain: mail that arrived while working is injected without
-    // any doorbell. Guarded continuation (only when mail was found) avoids loops.
+    // Turn-end auto-drain + quiet-run nudge. Mail injection takes priority;
+    // nudges are bounded (see shouldNudgeQuietRun). Guarded continuation
+    // (only when something was injected) avoids loops.
+    //
+    // Cost note: nudge-only settles also request one continuation turn — the
+    // reminder only works if the model gets a chance to act on it. Bounded to
+    // MAX_QUIET_RUN_NUDGES per communication streak.
     pi.on('agent_before_settle', async () => {
         const mail = await collectMailForInjection();
-        if (!mail) return;
-        return {
-            entries: [
-                {
-                    type: 'custom_message' as const,
-                    customType: MAIL_CUSTOM_TYPE,
-                    content: mail,
-                    display: true,
-                },
-            ],
-            continue: true,
-        };
+        const entries: {
+            type: 'custom_message';
+            customType: string;
+            content: string;
+            display: boolean;
+        }[] = [];
+        if (mail) {
+            entries.push({
+                type: 'custom_message',
+                customType: MAIL_CUSTOM_TYPE,
+                content: mail,
+                display: true,
+            });
+        }
+        const isSpawnedCoAgent = await detectSpawnedCoAgent();
+        const nudged = shouldNudgeQuietRun({
+            mailInjected: !!mail,
+            coAgentToolUsedSinceLastSettle,
+            quietRunNudgesSent,
+            isSpawnedCoAgent,
+        });
+        if (nudged) {
+            entries.push({
+                type: 'custom_message',
+                customType: 'co-agent-nudge',
+                content: CO_AGENT_NUDGE,
+                display: true,
+            });
+            quietRunNudgesSent++;
+        }
+        // The activity flag measures "co-agent tool use since the last settle":
+        // clear it unconditionally after the decision, so it never sticks. A
+        // reset only inside the nudge branch would disable the net forever
+        // after the first successful communication.
+        coAgentToolUsedSinceLastSettle = false;
+        if (entries.length === 0) return;
+        return { entries, continue: true };
     });
 }

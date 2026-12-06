@@ -52,6 +52,13 @@ describe('api inbox delivery', () => {
             if (cmd === 'ls') {
                 return { stdout: JSON.stringify({ terminals: [] }), stderr: '', exitCode: 0 };
             }
+            if (cmd === 'run') {
+                return {
+                    stdout: JSON.stringify({ address: 't-addr', agent: 'w-1' }),
+                    stderr: '',
+                    exitCode: 0,
+                };
+            }
             return { stdout: '', stderr: '', exitCode: 0 };
         };
     }
@@ -95,6 +102,64 @@ describe('api inbox delivery', () => {
         const sends = captured.filter(c => c[1] === 'send');
         expect(sends).toHaveLength(1);
         expect(sends[0]![3]).toBe(CO_AGENT_DOORBELL);
+    });
+
+    it('report messages carry type + taskId as data', async () => {
+        await store.ensureInbox('co-agent-dev');
+
+        await messageCoAgentTask(
+            {
+                backendId: 't-addr',
+                prompt: 'task done, summary here',
+                type: 'report',
+                taskId: 'co-agent-dev',
+            },
+            opts
+        );
+
+        const pending = await store.drain('co-agent-dev');
+        expect(pending).toHaveLength(1);
+        expect(pending[0]!.type).toBe('report');
+        expect(pending[0]!.taskId).toBe('co-agent-dev');
+    });
+
+    it('spawn stamps the protocol preamble only for extension-loaded children with parents', async () => {
+        process.env.HC_TERMINAL_ID = 't-parent';
+        const spawned = await spawnCoAgentTask(
+            { name: 'dev', prompt: 'Do the task', directory: '/tmp' },
+            opts
+        );
+        expect(spawned.ok).toBe(true);
+
+        const runCmd = captured.find(c => c[1] === 'run');
+        const promptArg = runCmd!.at(-1)!;
+        expect(promptArg).toContain('You are a co-agent.');
+        expect(promptArg).toContain("type 'report'");
+        expect(promptArg.endsWith('Do the task')).toBe(true);
+        expect(runCmd!.some(a => a.startsWith('co-agent.parent=t-parent'))).toBe(true);
+
+        // No task label minted: correlation id = terminal name
+        expect(runCmd!.some(a => a.startsWith('co-agent.task='))).toBe(false);
+    });
+
+    it('bare or parentless spawns get no protocol preamble', async () => {
+        const bare = await spawnCoAgentTask(
+            { name: 'dev', prompt: 'Do the task', directory: '/tmp', bareHarness: true },
+            opts
+        );
+        expect(bare.ok).toBe(true);
+        let runCmd = captured.find(c => c[1] === 'run');
+        expect(runCmd!.at(-1)).toBe('Do the task');
+
+        delete process.env.HC_TERMINAL_ID;
+        captured = [];
+        const parentless = await spawnCoAgentTask(
+            { name: 'dev', prompt: 'Do the task', directory: '/tmp' },
+            opts
+        );
+        expect(parentless.ok).toBe(true);
+        runCmd = captured.find(c => c[1] === 'run');
+        expect(runCmd!.at(-1)).toBe('Do the task');
     });
 
     it('bare target (co-agent.bare label): falls back to direct injection', async () => {

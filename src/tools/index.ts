@@ -87,11 +87,6 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
             ),
         }),
         execute: async (_toolCallId, params) => {
-            const selfAddr = getSelfBackendId();
-            const prompt_prefix = selfAddr
-                ? 'You are a co-agent. Messages from your parent arrive in your durable inbox and are injected automatically between your turns; an inbound [co-agent-mail] ping means mail is waiting. When your task is complete, report your results to your parent via message_co_agent_parent. Publish progress updates with set_co_agent_status.\n'
-                : '';
-            params.prompt = prompt_prefix + params.prompt;
             const result = await spawnCoAgentTask(params as SpawnCoAgentParams);
             if (!result.ok) {
                 return {
@@ -108,7 +103,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                 content: [
                     {
                         type: 'text',
-                        text: `Co-agent spawned: ${result.value.backendId} (worker: ${result.value.workerId || 'unknown'})`,
+                        text: `Co-agent spawned: ${result.value.backendId} (worker: ${result.value.workerId || 'unknown'}, task: ${result.value.terminalName ?? 'unknown'})`,
                     },
                 ],
                 details: {
@@ -210,9 +205,15 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         name: 'message_co_agent_parent',
         label: 'Message Co-Agent Parent',
         description:
-            'Send a message to the terminal that spawned this co-agent. Requires running inside a herdr terminal with a known parent.',
+            "Send a message to the terminal that spawned this co-agent. Requires running inside a herdr terminal with a known parent. Use type 'report' for your final task report - that is how your parent knows the task is done.",
         parameters: Type.Object({
             prompt: Type.String({ description: 'Message to send to the parent terminal' }),
+            type: Type.Optional(
+                Type.Union([Type.Literal('steer'), Type.Literal('report')], {
+                    description:
+                        "Message kind (default 'steer'; use 'report' for the final task report)",
+                })
+            ),
         }),
         execute: async (_toolCallId, params) => {
             const selfAddr = getSelfBackendId();
@@ -242,9 +243,13 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                     isError: true,
                 };
             }
+            // Task correlation: this co-agent's terminal name (one task per spawn)
+            const selfTaskId = self.ok ? self.value.name : undefined;
             const result = await messageCoAgentTask({
                 backendId: parentAddr,
                 prompt: params.prompt,
+                type: params.type ?? 'steer',
+                ...(selfTaskId ? { taskId: selfTaskId } : {}),
             });
             if (!result.ok) {
                 return {

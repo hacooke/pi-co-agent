@@ -24,6 +24,7 @@ import {
     type SpawnParams,
     type TerminalInfo,
 } from './types.js';
+import type { InboxMessageType } from './inbox/index.js';
 import {
     CO_AGENT_DOORBELL,
     createInboxStore,
@@ -76,6 +77,10 @@ export interface MessageCoAgentParams {
     backendId: string;
     /** The prompt/message to send */
     prompt: string;
+    /** Message kind (default 'steer'; use 'report' for a final task report) */
+    type?: InboxMessageType;
+    /** Task correlation id (e.g. the child's terminal name) attached as data */
+    taskId?: string;
 }
 
 /**
@@ -302,6 +307,43 @@ export async function purgeCoAgentInbox(key: string, opts?: ApiOpts): Promise<vo
     await store.purge(key);
 }
 
+/**
+ * Delivery-assurance nudge: injected after a quiet run (no co-agent tool use)
+ * of a spawned co-agent. Plain terminal text never reaches the parent, so a
+ * run that ends without communication is the prime missed-report window.
+ * Bounded to MAX_QUIET_RUN_NUDGES consecutive quiet runs, reset by any
+ * co-agent tool call.
+ */
+export const MAX_QUIET_RUN_NUDGES = 2;
+
+export const CO_AGENT_NUDGE =
+    'Reminder: text you print does NOT reach your parent - only message_co_agent_parent does. ' +
+    "If the task is fully complete, send your final report via message_co_agent_parent with type 'report'. " +
+    "If you need information or approval, ask via message_co_agent_parent with type 'steer' and wait for the reply. " +
+    'If you are deliberately idle (e.g. waiting on something outside this task), publish set_co_agent_status so your parent knows.';
+
+/** Inputs for the quiet-run nudge decision */
+export interface NudgeState {
+    /** Mail was injected at this settle (child has something to process; no nudge) */
+    mailInjected: boolean;
+    /** A co-agent tool was called since the last settle */
+    coAgentToolUsedSinceLastSettle: boolean;
+    /** Consecutive quiet-run nudges already sent (reset by co-agent tool use) */
+    quietRunNudgesSent: number;
+    /** This terminal is a spawned co-agent with a known parent */
+    isSpawnedCoAgent: boolean;
+}
+
+/** Pure decision: should this settle emit a nudge? */
+export function shouldNudgeQuietRun(state: NudgeState): boolean {
+    return (
+        state.isSpawnedCoAgent &&
+        !state.mailInjected &&
+        !state.coAgentToolUsedSinceLastSettle &&
+        state.quietRunNudgesSent < MAX_QUIET_RUN_NUDGES
+    );
+}
+
 /** Resolve which backend to use for a task call */
 function resolveBackend(opts?: ApiOpts): CoAgentBackend {
     return opts?.backend ?? getCoAgentBackend();
@@ -371,8 +413,33 @@ export function buildHarnessCommand(params: SpawnCoAgentParams): string[] {
 }
 
 /**
+ * Protocol preamble prepended to the initial prompt of spawned co-agents so
+ * they know the messaging conventions. Skipped for bare harnesses (the tools
+ * it references are not loaded there) and for spawns without a known parent
+ * (nothing can report back).
+ *
+ * Task correlation: one task per spawn, so the child's terminal name is the
+ * task id — its messages carry it as `taskId` (attached by
+ * message_co_agent_parent from the self terminal name), no label needed. If a
+ * child ever handles multiple sequential tasks, the orchestration layer (e.g.
+ * pi-workflows) mints and tracks its own ids instead.
+ */
+function coAgentPromptPrefix(): string {
+    return (
+        'You are a co-agent. Messages from your parent arrive in your durable inbox ' +
+        'and are injected automatically between your turns; an inbound [co-agent-mail] ping means ' +
+        'mail is waiting. If you need information or approval, ask your parent via ' +
+        "message_co_agent_parent (type 'steer') and wait for the reply. Publish progress updates " +
+        'with set_co_agent_status. When the task is fully complete, send your final report via ' +
+        "message_co_agent_parent with type 'report' - that is how your parent knows the task is done.\n"
+    );
+}
+
+/**
  * Spawn a new co-agent.
- * Pass params, get back handle or error.
+ * Pass params, get back handle or error. Non-blocking: returns immediately;
+ * the child's final report arrives later as an inbox message (type 'report',
+ * taskId = child's terminal name).
  */
 export async function spawnCoAgentTask(
     params: SpawnCoAgentParams,
@@ -398,7 +465,11 @@ export async function spawnCoAgentTask(
     if (params.bareHarness) {
         spawnParams.labels = { ...spawnParams.labels, [CO_AGENT_LABELS.BARE]: '1' };
     }
-    const result = await backend.spawn(spawnParams, buildHarnessCommand(params));
+    // Protocol preamble only when the child can act on it (extension loaded,
+    // parent known)
+    const promptPrefix = params.bareHarness || !parentAddr ? '' : coAgentPromptPrefix();
+    const harness = buildHarnessCommand({ ...params, prompt: promptPrefix + params.prompt });
+    const result = await backend.spawn(spawnParams, harness);
     // A successful spawn wires up both sides of the inbox: the child's inbox
     // (created before the child can drain, so early parent messages are never
     // lost to the direct fallback) and this terminal's own inbox, since from
@@ -457,8 +528,9 @@ export async function messageCoAgentTask(
     if (store && inboxKey && !isBare && (await store.hasInbox(inboxKey))) {
         const outgoing: OutgoingInboxMessage = {
             from: getSelfBackendId() ?? 'external',
-            type: 'steer',
+            type: params.type ?? 'steer',
             body: params.prompt,
+            ...(params.taskId ? { taskId: params.taskId } : {}),
         };
         await store.send(inboxKey, outgoing);
         // Unconditional doorbell: idempotent ping, intercepted by the target's

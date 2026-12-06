@@ -118,7 +118,9 @@ export interface CoAgentHandle {
     backendId: string;
     /** Backend-specific worker/agent identifier */
     workerId?: string | undefined;
-    /** Backend terminal name (e.g. `co-agent-dev`), when known at spawn */
+    /** Backend terminal name (e.g. `co-agent-dev`), when known at spawn.
+     * Doubles as the task correlation id: one task per spawn, so messages
+     * carrying the sender's name match back to the spawn without any label. */
     terminalName?: string | undefined;
     /** Current status */
     status: 'running' | 'finished' | 'killed' | 'unknown' | 'not_found';
