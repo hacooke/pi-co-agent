@@ -1,9 +1,10 @@
 /**
  * Command executor interface for herdr backend.
- * Production uses execFileSync; tests capture commands for assertion.
+ * Production uses async execFile; tests capture commands for assertion.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
 export interface CommandExecutor {
     (args: string[], env?: Record<string, string>, timeoutMs?: number): Promise<CommandResult>;
@@ -15,8 +16,10 @@ export interface CommandResult {
     exitCode: number;
 }
 
+const execFileAsync = promisify(execFile);
+
 /**
- * Default system executor using execFileSync.
+ * Default system executor using execFile (non-blocking).
  * args[0] is the command (e.g., 'hc', 'herdr-app'), args.slice(1) are its arguments.
  */
 export async function system_executor(
@@ -30,12 +33,12 @@ export async function system_executor(
         return { stdout: '', stderr: 'Empty command', exitCode: 1 };
     }
     try {
-        const stdout = execFileSync(cmd, cmdArgs, {
-            encoding: 'utf8',
+        const { stdout, stderr } = await execFileAsync(cmd, cmdArgs, {
+            encoding: 'utf8' as const,
             timeout: launchTimeoutMs,
             env: env ?? process.env,
         });
-        return { stdout, stderr: '', exitCode: 0 };
+        return { stdout, stderr, exitCode: 0 };
     } catch (error: any) {
         return {
             stdout: error.stdout ?? '',

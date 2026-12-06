@@ -1,9 +1,11 @@
 /**
  * HerdrBackend implementation of CoAgentBackend.
  */
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import type {
     CoAgentBackend,
+    CoAgentBackendCapabilities,
     SpawnParams,
     CoAgentHandle,
     BackendContext,
@@ -12,16 +14,18 @@ import type {
     CoAgentResult,
     HerdrBackendOptions,
     HerdrSpawnResult,
+    TerminalInfo,
 } from '../../types.js';
 import { err, ok } from '../../result.js';
 import type { HcLsResult, HcTerminal } from './types.js';
-import type { TerminalInfo } from '../../types.js';
 import { incrementName, kebabToSentence } from '../../utils.js';
 
 const HERDR_CORE = 'hc';
 
 export class HerdrBackend implements CoAgentBackend {
     readonly kind: CoAgentBackendKind = 'herdr';
+
+    readonly capabilities: CoAgentBackendCapabilities = { labels: true };
 
     constructor(private readonly context: BackendContext) {}
 
@@ -60,6 +64,9 @@ export class HerdrBackend implements CoAgentBackend {
             nameResult.value,
             ...(space ? ['--label', `herdr.space=${space}`] : []),
             ...(params.directory ? ['--cwd', params.directory] : []),
+            ...Object.entries(params.labels ?? {})
+                .map(([k, v]) => ['--label', `${k}=${v}`])
+                .flat(),
             ...(noParent ? ['--no-parent'] : []),
             ...(noNotify ? ['--no-notify'] : []),
             '--',
@@ -330,17 +337,62 @@ export class HerdrBackend implements CoAgentBackend {
         if (!result.ok) {
             return result;
         }
-        return ok(
-            result.value.map(
-                (t): TerminalInfo => ({
-                    address: t.address,
-                    name: t.name,
-                    state: t.state,
-                    agent: t.agent,
-                    reason: 'reason' in t ? t.reason : undefined,
-                })
-            )
-        );
+        return ok(result.value.map(t => this.toTerminalInfo(t)));
+    }
+
+    async getTerminal(handle: CoAgentHandle): Promise<CoAgentResult<TerminalInfo>> {
+        const result = await this.executor(['hc', 'get', handle.backendId, '--json']);
+        if (result.exitCode !== 0) {
+            return err(`hc get failed: ${result.stderr || result.stdout}`);
+        }
+        try {
+            const parsed = JSON.parse(result.stdout) as HcTerminal;
+            return ok(this.toTerminalInfo(parsed));
+        } catch {
+            return err('hc get output was not valid JSON');
+        }
+    }
+
+    async setLabels(
+        handle: CoAgentHandle,
+        labels: Record<string, string>
+    ): Promise<CoAgentResult<void>> {
+        const args = Object.entries(labels).map(([k, v]) => `${k}=${v}`);
+        if (args.length === 0) return ok(undefined);
+        const result = await this.executor(['hc', 'label', handle.backendId, ...args]);
+        if (result.exitCode !== 0) {
+            return err(`hc label failed: ${result.stderr || result.stdout}`);
+        }
+        return ok(undefined);
+    }
+
+    async waitFor(
+        handle: CoAgentHandle,
+        opts?: { timeoutMs?: number | undefined }
+    ): Promise<CoAgentResult<void>> {
+        const timeoutMs = opts?.timeoutMs ?? this.context.defaultTimeoutMs ?? 300000;
+        const result = await this.executor([
+            'hc',
+            'wait',
+            handle.backendId,
+            '--timeout',
+            String(Math.ceil(timeoutMs / 1000)),
+        ]);
+        if (result.exitCode !== 0) {
+            return err(`hc wait failed or timed out: ${result.stderr || result.stdout}`);
+        }
+        return ok(undefined);
+    }
+
+    private toTerminalInfo(t: HcTerminal): TerminalInfo {
+        return {
+            address: t.address,
+            name: t.name,
+            state: t.state,
+            agent: t.agent,
+            reason: 'reason' in t ? t.reason : undefined,
+            labels: t.labels,
+        };
     }
 
     /** Derive Herdr space ID from working directory by matching space.folder */
@@ -366,7 +418,10 @@ export class HerdrBackend implements CoAgentBackend {
 
     private async resolvePath(path: string): Promise<string> {
         try {
-            return execFileSync('realpath', [path], { encoding: 'utf8' }).trim();
+            const { stdout } = await promisify(execFile)('realpath', [path], {
+                encoding: 'utf8' as const,
+            });
+            return stdout.trim();
         } catch {
             return path;
         }

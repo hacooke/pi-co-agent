@@ -12,6 +12,9 @@ import {
     messageCoAgentTask,
     closeCoAgentTask,
     listCoAgentTerminals,
+    getCoAgentStatus,
+    setCoAgentStatus,
+    waitForCoAgent,
     type ApiOpts,
     type SpawnCoAgentParams,
 } from 'pi-co-agent/api.js';
@@ -36,14 +39,26 @@ describe('api', () => {
 
     /** Executor routing 'hc <cmd>' calls to canned responses */
     function herdrExecutor(
-        overrides?: Partial<Record<string, { stdout: string; exitCode: number }>>
+        overrides?: Partial<
+            Record<
+                string,
+                { stdout: string; exitCode: number } | (() => { stdout: string; exitCode: number })
+            >
+        >
     ): CommandExecutor {
         return async args => {
             captured.push(args);
             const cmd = args[1] ?? '';
             const override = overrides?.[cmd];
-            if (override)
-                return { stdout: override.stdout, stderr: '', exitCode: override.exitCode };
+            const canned = typeof override === 'function' ? override() : override;
+            if (canned) return { stdout: canned.stdout, stderr: '', exitCode: canned.exitCode };
+            if (cmd === 'get') {
+                return {
+                    stdout: JSON.stringify({ address: args[2], state: 'live' }),
+                    stderr: '',
+                    exitCode: 0,
+                };
+            }
             if (cmd === 'ls') {
                 return { stdout: JSON.stringify({ terminals: [] }), stderr: '', exitCode: 0 };
             }
@@ -71,6 +86,7 @@ describe('api', () => {
 
     beforeEach(() => {
         for (const key of ENV_KEYS) delete process.env[key];
+        delete process.env.HC_TERMINAL_ID;
         captured = [];
         testExecutor = herdrExecutor();
         opts = herdrOpts(testExecutor);
@@ -236,6 +252,161 @@ describe('api', () => {
         }
     });
 
+    it('spawnCoAgentTask stamps co-agent labels and parent address', async () => {
+        process.env.HC_TERMINAL_ID = 't-parent';
+        await spawnCoAgentTask(baseParams, opts);
+
+        const runCmd = captured.find(c => c[1] === 'run');
+        expect(runCmd).toBeDefined();
+        expect(runCmd).toContain('co-agent=1');
+        expect(runCmd).toContain('co-agent.parent=t-parent');
+    });
+
+    it('spawnCoAgentTask omits parent label when not inside a herdr terminal', async () => {
+        await spawnCoAgentTask(baseParams, opts);
+
+        const runCmd = captured.find(c => c[1] === 'run');
+        expect(runCmd).toContain('co-agent=1');
+        expect(runCmd!.some(a => a.startsWith('co-agent.parent='))).toBe(false);
+    });
+
+    it('spawnCoAgentTask auto-loads the co-agent extension unless bareHarness', async () => {
+        await spawnCoAgentTask(baseParams, opts);
+        let runCmd = captured.find(c => c[1] === 'run');
+        const harness = runCmd!.slice(runCmd!.indexOf('--') + 1);
+        expect(harness).toContain('-e');
+
+        await spawnCoAgentTask({ ...baseParams, bareHarness: true }, opts);
+        runCmd = captured.filter(c => c[1] === 'run').at(-1);
+        const bareHarnessArgs = runCmd!.slice(runCmd!.indexOf('--') + 1);
+        expect(bareHarnessArgs).not.toContain('-e');
+    });
+
+    it('waitForCoAgent blocks via hc wait with timeout in seconds', async () => {
+        await waitForCoAgent('t-addr', { timeoutMs: 4500, ...opts });
+
+        const waitCmd = captured.find(c => c[1] === 'wait');
+        expect(waitCmd).toEqual(['hc', 'wait', 't-addr', '--timeout', '5']);
+    });
+
+    it('setCoAgentStatus writes the status label via hc label', async () => {
+        await setCoAgentStatus({ done: true }, { backendId: 't-addr', ...opts });
+
+        const labelCmd = captured.find(c => c[1] === 'label');
+        expect(labelCmd).toEqual(['hc', 'label', 't-addr', 'co-agent.status={"done":true}']);
+    });
+
+    it('getCoAgentStatus reads and parses the status label', async () => {
+        const executor = herdrExecutor({
+            get: {
+                stdout: JSON.stringify({
+                    address: 't-addr',
+                    state: 'live',
+                    labels: { 'co-agent.status': '{"done":true,"summary":"ok"}' },
+                }),
+                exitCode: 0,
+            },
+        });
+        const result = await getCoAgentStatus('t-addr', herdrOpts(executor));
+
+        expect(result.ok).toBe(true);
+        if (result.ok && result.value) {
+            expect(result.value.value).toEqual({ done: true, summary: 'ok' });
+        } else {
+            expect.unreachable('expected a status value');
+        }
+    });
+
+    it('getCoAgentStatus returns undefined when no status label set', async () => {
+        const result = await getCoAgentStatus('t-addr', opts);
+        expect(result.ok).toBe(true);
+        if (result.ok) expect(result.value).toBeUndefined();
+    });
+
+    it('listCoAgentTerminals scopes to co-agents via label or name prefix', async () => {
+        captured = [];
+        const executor: CommandExecutor = async args => {
+            captured.push(args);
+            return {
+                stdout: JSON.stringify({
+                    terminals: [
+                        { address: 'a1', name: 'co-agent-x', state: 'live', agent: 'pi' },
+                        { address: 'a2', name: 'unrelated', state: 'live' },
+                        {
+                            address: 'a3',
+                            name: 'other-thing',
+                            state: 'live',
+                            labels: { 'co-agent': '1' },
+                        },
+                    ],
+                }),
+                stderr: '',
+                exitCode: 0,
+            };
+        };
+
+        const result = await listCoAgentTerminals({ ...herdrOpts(executor), scope: 'co-agents' });
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+            expect(result.value.map(t => t.address)).toEqual(['a1', 'a3']);
+        }
+    });
+
+    it('listCoAgentTerminals children scope filters by parent label', async () => {
+        process.env.HC_TERMINAL_ID = 't-parent';
+        captured = [];
+        const executor = herdrExecutor({
+            ls: {
+                stdout: JSON.stringify({
+                    terminals: [
+                        { address: 'a1', name: 'co-agent-x', state: 'live' },
+                        { address: 'a2', name: 'co-agent-y', state: 'live' },
+                    ],
+                }),
+                exitCode: 0,
+            },
+        });
+        // hc get: a1 is ours, a2 belongs to someone else
+        const baseExecutor = executor;
+        const executorWithLabels: CommandExecutor = async args => {
+            if (args[1] === 'get') {
+                const address = args[2];
+                const ours = address === 'a1';
+                return {
+                    stdout: JSON.stringify({
+                        address,
+                        state: 'live',
+                        labels: ours
+                            ? { 'co-agent.parent': 't-parent' }
+                            : { 'co-agent.parent': 't-other' },
+                    }),
+                    stderr: '',
+                    exitCode: 0,
+                };
+            }
+            return baseExecutor(args);
+        };
+
+        const result = await listCoAgentTerminals({
+            backend: new HerdrBackend({
+                executor: executorWithLabels,
+                defaultTimeoutMs: 300000,
+                defaultEnv: {},
+                defaultCwd: process.cwd(),
+            }),
+            scope: 'children',
+        });
+
+        expect(result.ok).toBe(true);
+        if (result.ok) expect(result.value.map(t => t.address)).toEqual(['a1']);
+    });
+
+    it('listCoAgentTerminals children scope errors outside a herdr terminal', async () => {
+        const result = await listCoAgentTerminals({ ...opts, scope: 'children' });
+        expect(result.ok).toBe(false);
+        if (!result.ok) expect(result.error).toContain('HC_TERMINAL_ID');
+    });
+
     it('task functions accept an injected fake backend without init', async () => {
         const calls: string[] = [];
         const fakeBackend: CoAgentBackend = {
@@ -250,6 +421,19 @@ describe('api', () => {
             },
             read: async () => ({ ok: true, value: '' }),
             getIdentity: async (handle: CoAgentHandle) => ({ ok: true, value: handle }),
+            getTerminal: async (handle: CoAgentHandle) => ({
+                ok: true,
+                value: {
+                    address: handle.backendId,
+                    state: 'live',
+                    labels: {},
+                },
+            }),
+            setLabels: async () => ({ ok: true, value: undefined }),
+            waitFor: async () => {
+                calls.push('wait');
+                return { ok: true, value: undefined };
+            },
             cancel: async () => {
                 calls.push('cancel');
                 return { ok: true, value: undefined };

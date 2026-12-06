@@ -21,6 +21,7 @@ export interface TerminalBase {
     state: TerminalState;
     turn: number;
     where?: string;
+    labels?: Record<string, string>;
 }
 
 // Live terminal

@@ -12,12 +12,17 @@
 import { createBackend, createDefaultBackendContext } from './backends/index.js';
 import { resolveCoAgentConfig, type ResolvedCoAgentConfig } from './config.js';
 import type { CoAgentConfig } from './config.js';
-import type {
-    CoAgentHandle,
-    CoAgentResult,
-    CoAgentBackend,
-    SpawnParams,
-    TerminalInfo,
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { err, ok } from './result.js';
+import {
+    CO_AGENT_LABELS,
+    CO_AGENT_NAME_PREFIX,
+    type CoAgentHandle,
+    type CoAgentResult,
+    type CoAgentBackend,
+    type SpawnParams,
+    type TerminalInfo,
 } from './types.js';
 
 /** Thinking level values matching pi CLI */
@@ -31,7 +36,7 @@ export interface SpawnCoAgentParams {
     /** Name to assign to the agent (used for terminal naming) */
     name: string;
     /** Skills to load - paths or skill names (for --skill flag, can specify multiple) */
-    skills: string[];
+    skills?: string[];
     /** Task prompt to send as Pi's initial message (passed after --) */
     prompt: string;
     /** Working directory for the agent */
@@ -48,6 +53,10 @@ export interface SpawnCoAgentParams {
     piArgs?: string[];
     /** Backend-specific options (e.g., herdr terminal config) */
     backendOptions?: Record<string, unknown>;
+    /** Skip auto-loading the pi-co-agent extension into the child (for bespoke comms) */
+    bareHarness?: boolean;
+    /** Extra metadata labels to attach (merged over the auto co-agent labels) */
+    labels?: Record<string, string>;
 }
 
 /**
@@ -87,6 +96,17 @@ export interface ApiOpts {
     /** Working directory default for spawn (overrides resolved config) */
     defaultCwd?: string;
 }
+
+/** Result of getCoAgentStatus: raw label value plus parsed JSON when applicable */
+export interface CoAgentStatus {
+    /** Raw label value */
+    raw: string;
+    /** Parsed value if the label was valid JSON, otherwise the raw string */
+    value: unknown;
+}
+
+/** Scope for listCoAgentTerminals */
+export type ListScope = 'all' | 'co-agents' | 'children';
 
 /** Internal backend instance for the extension */
 let coAgentBackend: ReturnType<typeof createBackend> | null = null;
@@ -133,6 +153,20 @@ function resolveBackend(opts?: ApiOpts): CoAgentBackend {
     return opts?.backend ?? getCoAgentBackend();
 }
 
+/** Backend ID of the terminal this process runs in, when running inside herdr */
+export function getSelfBackendId(): string | undefined {
+    return process.env.HC_TERMINAL_ID || undefined;
+}
+
+/** Path of the bundled pi extension, for auto-loading into spawned co-agents */
+function coAgentExtensionPath(): string | undefined {
+    const base = fileURLToPath(new URL('./extension/index.js', import.meta.url));
+    if (fs.existsSync(base)) return base;
+    const ts = base.replace(/\.js$/, '.ts');
+    if (fs.existsSync(ts)) return ts;
+    return undefined;
+}
+
 /**
  * Build the pi harness command from spawn parameters.
  * Returns full command array starting with 'pi'.
@@ -141,7 +175,7 @@ export function buildHarnessCommand(params: SpawnCoAgentParams): string[] {
     const args: string[] = ['pi'];
 
     // Skills (multiple --skill flags)
-    for (const skill of params.skills) {
+    for (const skill of params.skills ?? []) {
         args.push('--skill', skill);
     }
 
@@ -153,6 +187,12 @@ export function buildHarnessCommand(params: SpawnCoAgentParams): string[] {
     // Extensions
     for (const ext of params.extensions ?? []) {
         args.push('-e', ext);
+    }
+
+    // Auto-load our own extension so spawned agents have co-agent tools
+    if (!params.bareHarness) {
+        const selfExt = coAgentExtensionPath();
+        if (selfExt) args.push('-e', selfExt);
     }
 
     // Model
@@ -186,10 +226,18 @@ export async function spawnCoAgentTask(
 ): Promise<CoAgentResult<CoAgentHandle>> {
     const backend = resolveBackend(opts);
     const defaultCwd = opts?.defaultCwd ?? getResolvedCoAgentConfig().defaultCwd;
+    // Stamp co-agent convention labels: managed marker + parent address when known
+    const parentAddr = getSelfBackendId();
+    const labels: Record<string, string> = {
+        [CO_AGENT_LABELS.MANAGED]: '1',
+        ...(parentAddr ? { [CO_AGENT_LABELS.PARENT]: parentAddr } : {}),
+        ...params.labels,
+    };
     const spawnParams: SpawnParams = {
         name: params.name,
         directory: params.directory ?? defaultCwd,
         backendOptions: params.backendOptions,
+        labels,
     };
     return backend.spawn(spawnParams, buildHarnessCommand(params));
 }
@@ -252,12 +300,113 @@ export async function closeCoAgentTask(
 }
 
 /**
- * List all co-agent terminals known to the backend.
+ * List terminals known to the backend, optionally scoped.
+ * 'co-agents': terminals marked by the co-agent label or name prefix.
+ * 'children': co-agents spawned by this terminal (requires labels; errors when
+ * this process is not itself a herdr terminal).
  */
-export async function listCoAgentTerminals(opts?: ApiOpts): Promise<CoAgentResult<TerminalInfo[]>> {
+export async function listCoAgentTerminals(
+    opts?: ApiOpts & { scope?: ListScope }
+): Promise<CoAgentResult<TerminalInfo[]>> {
     const backend = resolveBackend(opts);
-    return backend.listTerminals();
+    const scope = opts?.scope ?? 'all';
+    const result = await backend.listTerminals();
+    if (!result.ok) return result;
+    if (scope === 'all') return result;
+
+    const isCoAgent = (t: TerminalInfo) =>
+        t.labels?.[CO_AGENT_LABELS.MANAGED] === '1' ||
+        (t.name?.startsWith(CO_AGENT_NAME_PREFIX) ?? false);
+    const candidates = result.value.filter(isCoAgent);
+    if (scope === 'co-agents') return ok(candidates);
+
+    // scope === 'children': filter by parent label (needs per-terminal labels)
+    const selfAddr = getSelfBackendId();
+    if (!selfAddr) {
+        return err(
+            'children scope requires this process to run inside a herdr terminal (HC_TERMINAL_ID)'
+        );
+    }
+    const children: TerminalInfo[] = [];
+    for (const t of candidates) {
+        const info = await backend.getTerminal({ backendId: t.address, status: 'running' });
+        if (info.ok && info.value.labels?.[CO_AGENT_LABELS.PARENT] === selfAddr) {
+            children.push(info.value);
+        }
+    }
+    return ok(children);
+}
+
+/**
+ * Get full terminal info (including labels when supported) for a co-agent.
+ */
+export async function getCoAgentTerminal(
+    backendId: string,
+    opts?: ApiOpts
+): Promise<CoAgentResult<TerminalInfo>> {
+    return resolveBackend(opts).getTerminal({ backendId, status: 'running' });
+}
+
+/**
+ * Get the last status reported by a co-agent via the status label.
+ * Returns undefined when no status has been set.
+ */
+export async function getCoAgentStatus(
+    backendId: string,
+    opts?: ApiOpts
+): Promise<CoAgentResult<CoAgentStatus | undefined>> {
+    const info = await getCoAgentTerminal(backendId, opts);
+    if (!info.ok) return info;
+    const raw = info.value.labels?.[CO_AGENT_LABELS.STATUS];
+    if (raw === undefined) return ok(undefined);
+    let value: unknown;
+    try {
+        value = JSON.parse(raw);
+    } catch {
+        value = raw;
+    }
+    return ok({ raw, value });
+}
+
+/**
+ * Set the status label on this terminal (for reporting to a parent),
+ * or on an explicit backendId when given.
+ */
+export async function setCoAgentStatus(
+    status: unknown,
+    opts?: ApiOpts & { backendId?: string | undefined }
+): Promise<CoAgentResult<void>> {
+    const backendId = opts?.backendId ?? getSelfBackendId();
+    if (!backendId) {
+        return err(
+            'setCoAgentStatus requires running inside a herdr terminal (HC_TERMINAL_ID) or an explicit backendId'
+        );
+    }
+    const raw = typeof status === 'string' ? status : JSON.stringify(status);
+    return resolveBackend(opts).setLabels(
+        { backendId, status: 'running' },
+        {
+            [CO_AGENT_LABELS.STATUS]: raw,
+        }
+    );
+}
+
+/**
+ * Wait until a co-agent's program stops working (idle or finished).
+ * Blocks up to timeoutMs (default: configured defaultTimeoutMs).
+ */
+export async function waitForCoAgent(
+    backendId: string,
+    opts?: ApiOpts & { timeoutMs?: number | undefined }
+): Promise<CoAgentResult<void>> {
+    return resolveBackend(opts).waitFor(
+        { backendId, status: 'running' },
+        {
+            timeoutMs: opts?.timeoutMs,
+        }
+    );
 }
 
 /** Re-export types for convenience */
 export type { CoAgentHandle, CoAgentResult, CoAgentBackend } from './types.js';
+export { CO_AGENT_LABELS, CO_AGENT_NAME_PREFIX } from './types.js';

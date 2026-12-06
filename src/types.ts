@@ -17,6 +17,29 @@ export const KnownBackendKinds = {
 export type { CoAgentResult };
 
 /**
+ * Label keys used by the co-agent convention.
+ * Backends with metadata support attach these; others drop them (name-prefix
+ * `co-agent-` is the portable identification floor).
+ */
+export const CO_AGENT_LABELS = {
+    /** Marks a terminal as managed by pi-co-agent (value '1') */
+    MANAGED: 'co-agent',
+    /** Backend ID of the terminal that spawned this co-agent */
+    PARENT: 'co-agent.parent',
+    /** Last reported status (string or JSON) */
+    STATUS: 'co-agent.status',
+} as const;
+
+/** Name prefix given to every spawned co-agent terminal (portable across backends) */
+export const CO_AGENT_NAME_PREFIX = 'co-agent-';
+
+/** Optional backend capabilities, reported by the backend */
+export interface CoAgentBackendCapabilities {
+    /** Backend supports per-terminal key-value labels (set at spawn, mutable, queryable) */
+    labels?: boolean;
+}
+
+/**
  * Minimal spawn parameters needed by the backend itself.
  * Only what the backend infrastructure needs - CLI args go in harnessCmd.
  */
@@ -27,6 +50,8 @@ export interface SpawnParams {
     directory: string;
     /** Backend-specific options */
     backendOptions?: Record<string, unknown> | undefined;
+    /** Metadata labels to attach (backends without support drop them) */
+    labels?: Record<string, string> | undefined;
 }
 
 /** Herdr-specific backend options */
@@ -102,6 +127,8 @@ export interface TerminalInfo {
     state: 'live' | 'finished' | string;
     agent?: string | undefined;
     reason?: string | undefined;
+    /** Metadata labels, only when the backend supports them */
+    labels?: Record<string, string> | undefined;
 }
 
 /**
@@ -110,6 +137,8 @@ export interface TerminalInfo {
  */
 export interface CoAgentBackend {
     readonly kind: CoAgentBackendKind;
+    /** Optional capability flags */
+    readonly capabilities?: CoAgentBackendCapabilities | undefined;
     /** Spawn a new co-agent */
     spawn(params: SpawnParams, harnessCmd: string[]): Promise<CoAgentResult<CoAgentHandle>>;
     /** Send a prompt to a running co-agent */
@@ -118,6 +147,15 @@ export interface CoAgentBackend {
     read(handle: CoAgentHandle): Promise<CoAgentResult<string>>;
     /** Get current identity/status */
     getIdentity(handle: CoAgentHandle): Promise<CoAgentResult<CoAgentHandle>>;
+    /** Get full terminal info including labels (when supported) */
+    getTerminal(handle: CoAgentHandle): Promise<CoAgentResult<TerminalInfo>>;
+    /** Set metadata labels on a terminal (requires labels capability) */
+    setLabels(handle: CoAgentHandle, labels: Record<string, string>): Promise<CoAgentResult<void>>;
+    /** Wait until the terminal's program stops working (idle or finished) */
+    waitFor(
+        handle: CoAgentHandle,
+        opts?: { timeoutMs?: number | undefined }
+    ): Promise<CoAgentResult<void>>;
     /** Cancel/kill the co-agent */
     cancel(handle: CoAgentHandle): Promise<CoAgentResult<void>>;
     /** List all terminals */

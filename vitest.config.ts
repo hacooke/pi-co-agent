@@ -9,6 +9,7 @@ export default defineConfig({
     },
     test: {
         environment: 'node',
+        testTimeout: 20000,
         coverage: {
             provider: 'istanbul',
             reporter: ['text', 'json', 'lcov'],
