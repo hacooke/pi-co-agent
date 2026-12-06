@@ -27,7 +27,7 @@ export {
 export { HerdrBackend } from './backends/herdr/index.js';
 
 // Tools (used by standalone agents)
-export { registerCoAgentTools } from './tools/index.js';
+export { registerCoAgentTools, activateTools } from './tools/index.js';
 
 // Config loading (usable by processes external to Pi)
 export * from './config.js';

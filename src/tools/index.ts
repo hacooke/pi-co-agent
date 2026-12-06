@@ -32,6 +32,33 @@ interface CoAgentToolDetails {
 }
 
 /**
+ * Tool activation model (context-bloat control):
+ * - `co_agent_enable` is the only always-active tool; it unlocks PARENT_TOOL_NAMES.
+ * - `drain_inbox` activates event-driven (parent spawned a child / registered as co-agent).
+ * - `message_co_agent_parent` activates via session-start label detection in the
+ *   extension (spawned child detects its own MANAGED/PARENT labels and unlocks
+ *   its receive path; see extension session_start).
+ */
+const PARENT_TOOL_NAMES = [
+    'spawn_co_agent',
+    'message_co_agent',
+    'close_co_agent',
+    'read_co_agent',
+    'interrupt_co_agent',
+    'wait_co_agent',
+    'list_co_agents',
+    'register_co_agent',
+] as const;
+const ENABLE_TOOL_NAME = 'co_agent_enable';
+
+/** Activate tools by name, preserving everything already active. */
+export function activateTools(pi: ExtensionAPI, names: readonly string[]): void {
+    const active = new Set(pi.getActiveTools());
+    for (const name of names) active.add(name);
+    pi.setActiveTools([...active]);
+}
+
+/**
  * Register co-agent tools with the Pi extension API.
  * Requires initCoAgentApi(pi) to have been called first (done in extension's session_start).
  */
@@ -41,6 +68,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         name: 'spawn_co_agent',
         label: 'Spawn Co-Agent',
         description: 'Launch a new co-agent with skills and prompt',
+        defaultActive: false,
         parameters: Type.Object({
             name: Type.String({ description: 'Name for the co-agent' }),
             skills: Type.Optional(
@@ -97,6 +125,8 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                     isError: true,
                 };
             }
+            // This session can now receive reports: drain_inbox becomes relevant
+            activateTools(pi, ['drain_inbox']);
             return {
                 content: [
                     {
@@ -119,6 +149,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         label: 'Message Co-Agent',
         description:
             "Send a message/prompt to a co-agent. Delivered durably to the co-agent's inbox (survives restarts) with a doorbell ping; falls back to direct injection when the target has no inbox.",
+        defaultActive: false,
         parameters: Type.Object({
             backendId: Type.String({ description: 'Terminal address of the co-agent' }),
             prompt: Type.String({ description: 'Message to send to the co-agent' }),
@@ -161,6 +192,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         name: 'close_co_agent',
         label: 'Close Co-Agent',
         description: 'Kill a co-agent and optionally read its terminal output',
+        defaultActive: false,
         parameters: Type.Object({
             backendId: Type.String({ description: 'Terminal address of the co-agent' }),
             readContent: Type.Optional(
@@ -204,6 +236,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         label: 'Message Co-Agent Parent',
         description:
             "Send a message to the terminal that spawned this co-agent. Requires running inside a herdr terminal with a known parent. Use type 'report' for your final task report - that is how your parent knows the task is done.",
+        defaultActive: false,
         parameters: Type.Object({
             prompt: Type.String({ description: 'Message to send to the parent terminal' }),
             type: Type.Optional(
@@ -274,6 +307,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         label: 'Read Co-Agent Terminal',
         description:
             "Debugging only - do NOT use this to collect a co-agent's results; its final report arrives as a message via message_co_agent_parent (type 'report'), and interim updates as steer messages. Reading duplicates context and pulls in terminal scaffolding. Only read a terminal that appears stuck or broken.",
+        defaultActive: false,
         parameters: Type.Object({
             backendId: Type.String({ description: 'Terminal address of the co-agent' }),
         }),
@@ -297,6 +331,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         label: 'Interrupt Co-Agent',
         description:
             "Press a running co-agent's stop key without killing it. Use to stop runaway work before steering with message_co_agent; for hard termination use close_co_agent instead.",
+        defaultActive: false,
         parameters: Type.Object({
             backendId: Type.String({ description: 'Terminal address of the co-agent' }),
         }),
@@ -329,6 +364,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         label: 'Wait For Co-Agent',
         description:
             "Block until a co-agent's program stops working (idle or finished). Use instead of polling, sleeping, or reading the terminal. The co-agent's final report arrives as a message afterwards. User input pauses the wait: if your human steers mid-wait, the call returns a state snapshot immediately.",
+        defaultActive: false,
         parameters: Type.Object({
             backendId: Type.String({ description: 'Terminal address of the co-agent' }),
             timeoutMs: Type.Optional(
@@ -378,6 +414,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         label: 'List Co-Agents',
         description:
             "List co-agent terminals. Default scope 'children' shows co-agents spawned by this terminal.",
+        defaultActive: false,
         parameters: Type.Object({
             scope: Type.Optional(
                 Type.Union(
@@ -417,6 +454,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         label: 'Drain Inbox',
         description:
             'Consume all pending inbox messages addressed to this co-agent, oldest first. Mail is normally auto-injected between your turns; use this only to check for mail that arrived while you were already handling some, or when you suspect missed delivery. Draining consumes the messages permanently.',
+        defaultActive: false,
         parameters: Type.Object({}),
         execute: async () => {
             const result = await drainCoAgentInbox();
@@ -451,6 +489,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         label: 'Register Co-Agent',
         description:
             'Enable this terminal to receive co-agent inbox messages. Spawned co-agents are registered automatically; use this to opt in when this session receives messages from other co-agents but has not spawned any itself.',
+        defaultActive: false,
         parameters: Type.Object({}),
         execute: async () => {
             const result = await registerCoAgentSelf();
@@ -461,11 +500,34 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                     isError: true,
                 };
             }
+            // This session can now receive inbox mail: drain_inbox becomes relevant
+            activateTools(pi, ['drain_inbox']);
             return {
                 content: [
                     {
                         type: 'text',
                         text: `Registered as co-agent "${result.value.key}". Inbound messages will be auto-injected between turns; other agents can send to this terminal's name.`,
+                    },
+                ],
+                details: undefined,
+            };
+        },
+    });
+
+    // Tool: co_agent_enable — the only always-active co-agent tool; unlocks the rest
+    pi.registerTool({
+        name: ENABLE_TOOL_NAME,
+        label: 'Enable Co-Agent Tools',
+        description:
+            'Enable co-agent tools: spawn co-agents, message them, wait on them, or register this terminal as a co-agent. Call this when the task involves co-agents.',
+        parameters: Type.Object({}),
+        execute: async () => {
+            activateTools(pi, PARENT_TOOL_NAMES);
+            return {
+                content: [
+                    {
+                        type: 'text',
+                        text: 'Co-agent tools enabled: spawn_co_agent, message_co_agent, close_co_agent, read_co_agent, interrupt_co_agent, wait_co_agent, list_co_agents, register_co_agent.',
                     },
                 ],
                 details: undefined,

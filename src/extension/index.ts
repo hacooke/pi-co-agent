@@ -19,6 +19,7 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import {
     initCoAgentApi,
     registerCoAgentTools,
+    activateTools,
     collectMailForInjection,
     ackCoAgentMail,
     pauseActiveWaits,
@@ -34,7 +35,13 @@ import { CO_AGENT_LABELS } from '../types.js';
 const MAIL_CUSTOM_TYPE = 'co-agent-mail';
 
 /** Tools whose use counts as co-agent communication activity */
-const CO_AGENT_TOOL_NAMES = new Set(['message_co_agent', 'message_co_agent_parent', 'drain_inbox']);
+/**
+ * Tools that count as co-agent engagement for the quiet-run nudge. Only
+ * *sending* a message counts: a run that merely checked mail (drain_inbox) or
+ * unlocked the toolset (co_agent_enable) and then finished without reporting
+ * is exactly the case the nudge exists for.
+ */
+const CO_AGENT_COMMS_TOOL_NAMES = new Set(['message_co_agent', 'message_co_agent_parent']);
 
 export default function (pi: ExtensionAPI) {
     // Session-scoped nudge bookkeeping
@@ -49,11 +56,30 @@ export default function (pi: ExtensionAPI) {
     pi.on('session_start', async () => {
         initCoAgentApi();
         registerCoAgentTools(pi);
+        // Spawned children get their receive path (reply + drain) active from
+        // turn 1 — no unlock step in the child's critical path. Detection is
+        // the spawn-time MANAGED/PARENT labels; the hc get resolves long before
+        // the child's first model turn (spawn boot takes seconds).
+        try {
+            const selfAddr = getSelfBackendId();
+            if (selfAddr) {
+                const self = await getCoAgentTerminal(selfAddr);
+                if (
+                    self.ok &&
+                    self.value.labels?.[CO_AGENT_LABELS.MANAGED] === '1' &&
+                    !!self.value.labels?.[CO_AGENT_LABELS.PARENT]
+                ) {
+                    activateTools(pi, ['message_co_agent_parent', 'drain_inbox']);
+                }
+            }
+        } catch {
+            // Degraded: child tools stay locked; direct-send fallback still works
+        }
     });
 
-    // Co-agent tool use resets the quiet-run streak
+    // Sending a co-agent message resets the quiet-run streak
     pi.on('tool_call', async event => {
-        if (CO_AGENT_TOOL_NAMES.has(event.toolName)) {
+        if (CO_AGENT_COMMS_TOOL_NAMES.has(event.toolName)) {
             coAgentToolUsedSinceLastSettle = true;
             quietRunNudgesSent = 0;
         }
