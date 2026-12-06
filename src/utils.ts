@@ -1,6 +1,3 @@
-import fs from 'node:fs';
-import { execFileSync } from 'node:child_process';
-
 /**
  * Convert kebab-case name to sentence case, stripping "co-agent-" prefix.
  * Examples:
@@ -39,23 +36,4 @@ export function incrementName(name: string): string {
         return `${prefix}-${Number(num) + 1}`;
     }
     return `${name}-2`;
-}
-
-/**
- * Resolve the pi binary path.
- */
-export function resolvePiBinary(): string {
-    // 1. PI_BIN env var
-    if (process.env.PI_BIN && fs.existsSync(process.env.PI_BIN)) {
-        return process.env.PI_BIN;
-    }
-
-    // 2. PATH lookup via 'command -v' (POSIX) or 'where' (Windows)
-    try {
-        const found = execFileSync('command', ['-v', 'pi'], { encoding: 'utf8' }).trim();
-        if (found.length > 0) return found;
-    } catch {}
-
-    // 3. Fallback: assume 'pi' is in PATH
-    return 'pi';
 }
