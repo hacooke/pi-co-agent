@@ -66,21 +66,17 @@ export interface HerdrBackendOptions {
     noNotify?: boolean;
 }
 
-/** Enhanced spawn result with herdr tab info */
+/**
+ * Herdr-specific spawn result. Tab discovery/rename is fire-and-forget (see
+ * `findAndRenameTab`), so tab details are deliberately absent from the result:
+ * spawn returns as soon as the terminal exists.
+ */
 export interface HerdrSpawnResult {
     backendId: string;
     workerId?: string;
     status: 'running' | 'finished' | 'killed' | 'unknown' | 'not_found';
-    /** Herdr tab ID */
-    tab?: string;
-    /** Herdr tab name */
-    tabName?: string;
-    /** Whether tab rename was verified */
-    tabRenamed?: boolean;
-    /** Herdr space ID */
+    /** Herdr space ID the terminal was requested in (raw, not re-resolved) */
     space?: string;
-    /** Any tab/space error */
-    tabError?: string;
 }
 
 /**

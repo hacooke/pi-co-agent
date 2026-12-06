@@ -94,20 +94,12 @@ export class HerdrBackend implements CoAgentBackend {
         const backendId = String(parsed.address);
         const workerId = parsed.agent ? String(parsed.agent) : '';
 
-        // If space provided, find and rename the tab
-        let tab: string | undefined;
-        let tabName: string | undefined;
-        let tabRenamed = false;
-        let tabError: string | undefined;
-        let resolvedSpace: string | undefined = space;
-
+        // Tab discovery + rename is cosmetic: run it in the background so
+        // spawn returns as soon as the terminal exists (previously up to ~7s
+        // of polling in the critical path). Failures are ignored — worst case
+        // the tab keeps its generated name.
         if (space) {
-            const tabResult = await this.findAndRenameTab(backendId, space, params.name);
-            tab = tabResult.tab;
-            tabName = tabResult.tabName;
-            tabRenamed = tabResult.tabRenamed;
-            tabError = tabResult.tabError;
-            resolvedSpace = tabResult.space;
+            void this.findAndRenameTab(backendId, space, params.name).catch(() => {});
         }
 
         return ok({
@@ -115,11 +107,7 @@ export class HerdrBackend implements CoAgentBackend {
             workerId: workerId || undefined,
             terminalName: nameResult.value,
             status: 'running',
-            tab,
-            tabName,
-            tabRenamed,
-            space: resolvedSpace,
-            tabError,
+            space,
         } as HerdrSpawnResult);
     }
 
