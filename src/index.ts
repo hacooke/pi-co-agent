@@ -3,7 +3,7 @@
  *
  * Main exports:
  * - Backend interface + implementations
- * - General protocol + tools
+ * - High-level API + tools
  */
 
 // Backend interface + implementations (used by pi-workflows)
@@ -26,8 +26,7 @@ export {
 } from './backends/index.js';
 export { HerdrBackend } from './backends/herdr/index.js';
 
-// General protocol + tools (used by standalone agents)
-export * from './protocol/index.js';
+// Tools (used by standalone agents)
 export { registerCoAgentTools } from './tools/index.js';
 
 // Config loading (usable by processes external to Pi)

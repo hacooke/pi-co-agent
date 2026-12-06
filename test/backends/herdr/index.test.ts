@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { createBackend, listBackendKinds } from 'pi-co-agent/backends/index.js';
 import { HerdrBackend } from 'pi-co-agent/backends/herdr/index.js';
-import { buildHarnessCommand, type SpawnCoAgentParams } from 'pi-co-agent/protocol/index.js';
+import { buildHarnessCommand, type SpawnCoAgentParams } from 'pi-co-agent/api.js';
 import type { CommandExecutor } from 'pi-co-agent/backends/command-executor.js';
 import type { SpawnParams } from 'pi-co-agent/types.js';
 import { isOk } from 'pi-co-agent/result.js';
