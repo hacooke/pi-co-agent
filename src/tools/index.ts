@@ -11,7 +11,6 @@ import {
     closeCoAgentTask,
     listCoAgentTerminals,
     getCoAgentTerminal,
-    setCoAgentStatus,
     waitForCoAgent,
     interruptCoAgent,
     getCoAgentBackend,
@@ -269,42 +268,12 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         },
     });
 
-    // Tool: set_co_agent_status
-    pi.registerTool({
-        name: 'set_co_agent_status',
-        label: 'Set Co-Agent Status',
-        description:
-            'Publish a structured status for this co-agent (visible to parents without reading the terminal). Pass a JSON string for structured status.',
-        parameters: Type.Object({
-            status: Type.String({
-                description: 'Status to report - free text or JSON string',
-            }),
-        }),
-        execute: async (_toolCallId, params) => {
-            let status: unknown = params.status;
-            try {
-                status = JSON.parse(params.status);
-            } catch {
-                // keep raw string
-            }
-            const result = await setCoAgentStatus(status);
-            if (!result.ok) {
-                return {
-                    content: [{ type: 'text', text: `Failed to set status: ${result.error}` }],
-                    details: undefined,
-                    isError: true,
-                };
-            }
-            return { content: [{ type: 'text', text: 'Status published.' }], details: undefined };
-        },
-    });
-
     // Tool: read_co_agent
     pi.registerTool({
         name: 'read_co_agent',
         label: 'Read Co-Agent Terminal',
         description:
-            "Debugging only - do NOT use this to collect a co-agent's results; its report arrives as a message after wait_co_agent, and its structured status via the status label. Reading duplicates context and pulls in terminal scaffolding. Only read a terminal that appears stuck or broken.",
+            "Debugging only - do NOT use this to collect a co-agent's results; its final report arrives as a message via message_co_agent_parent (type 'report'), and interim updates as steer messages. Reading duplicates context and pulls in terminal scaffolding. Only read a terminal that appears stuck or broken.",
         parameters: Type.Object({
             backendId: Type.String({ description: 'Terminal address of the co-agent' }),
         }),
@@ -359,7 +328,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         name: 'wait_co_agent',
         label: 'Wait For Co-Agent',
         description:
-            "Block until a co-agent's program stops working (idle or finished). Use instead of polling, sleeping, or reading the terminal. The co-agent's final report arrives as a message afterwards; check its published status for structured results. User input pauses the wait: if your human steers mid-wait, the call returns a state snapshot immediately.",
+            "Block until a co-agent's program stops working (idle or finished). Use instead of polling, sleeping, or reading the terminal. The co-agent's final report arrives as a message afterwards. User input pauses the wait: if your human steers mid-wait, the call returns a state snapshot immediately.",
         parameters: Type.Object({
             backendId: Type.String({ description: 'Terminal address of the co-agent' }),
             timeoutMs: Type.Optional(
@@ -396,7 +365,6 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                 .filter(Boolean)
                 .join(' ');
             if (stateBits) parts.push(`Snapshot: ${stateBits}`);
-            if (snap.lastStatus !== undefined) parts.push(`Last status: ${snap.lastStatus}`);
             return {
                 content: [{ type: 'text', text: parts.join(' ') }],
                 details: undefined,

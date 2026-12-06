@@ -27,7 +27,6 @@ export const CO_AGENT_LABELS = {
     /** Backend ID of the terminal that spawned this co-agent */
     PARENT: 'co-agent.parent',
     /** Last reported status (string or JSON) */
-    STATUS: 'co-agent.status',
     /** Marks a terminal as spawned without the co-agent extension (cannot drain an inbox) */
     BARE: 'co-agent.bare',
 } as const;

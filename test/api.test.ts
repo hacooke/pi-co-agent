@@ -14,8 +14,6 @@ import {
     listCoAgentTerminals,
     getCoAgentTerminal,
     interruptCoAgent,
-    getCoAgentStatus,
-    setCoAgentStatus,
     waitForCoAgent,
     type ApiOpts,
     type SpawnCoAgentParams,
@@ -289,40 +287,6 @@ describe('api', () => {
 
         const waitCmd = captured.find(c => c[1] === 'wait');
         expect(waitCmd).toEqual(['hc', 'wait', 't-addr', '--timeout', '5']);
-    });
-
-    it('setCoAgentStatus writes the status label via hc label', async () => {
-        await setCoAgentStatus({ done: true }, { backendId: 't-addr', ...opts });
-
-        const labelCmd = captured.find(c => c[1] === 'label');
-        expect(labelCmd).toEqual(['hc', 'label', 't-addr', 'co-agent.status={"done":true}']);
-    });
-
-    it('getCoAgentStatus reads and parses the status label', async () => {
-        const executor = herdrExecutor({
-            get: {
-                stdout: JSON.stringify({
-                    address: 't-addr',
-                    state: 'live',
-                    labels: { 'co-agent.status': '{"done":true,"summary":"ok"}' },
-                }),
-                exitCode: 0,
-            },
-        });
-        const result = await getCoAgentStatus('t-addr', herdrOpts(executor));
-
-        expect(result.ok).toBe(true);
-        if (result.ok && result.value) {
-            expect(result.value.value).toEqual({ done: true, summary: 'ok' });
-        } else {
-            expect.unreachable('expected a status value');
-        }
-    });
-
-    it('getCoAgentStatus returns undefined when no status label set', async () => {
-        const result = await getCoAgentStatus('t-addr', opts);
-        expect(result.ok).toBe(true);
-        if (result.ok) expect(result.value).toBeUndefined();
     });
 
     it('listCoAgentTerminals scopes to co-agents via label or name prefix', async () => {

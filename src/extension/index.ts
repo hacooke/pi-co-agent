@@ -34,12 +34,7 @@ import { CO_AGENT_LABELS } from '../types.js';
 const MAIL_CUSTOM_TYPE = 'co-agent-mail';
 
 /** Tools whose use counts as co-agent communication activity */
-const CO_AGENT_TOOL_NAMES = new Set([
-    'message_co_agent',
-    'message_co_agent_parent',
-    'set_co_agent_status',
-    'drain_inbox',
-]);
+const CO_AGENT_TOOL_NAMES = new Set(['message_co_agent', 'message_co_agent_parent', 'drain_inbox']);
 
 export default function (pi: ExtensionAPI) {
     // Session-scoped nudge bookkeeping

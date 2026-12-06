@@ -317,7 +317,6 @@ describe('api inbox delivery', () => {
                         state: 'live',
                         status: 'working',
                         turn: 7,
-                        labels: { 'co-agent.status': 'still on it' },
                     }),
                     stderr: '',
                     exitCode: 0,
@@ -330,7 +329,6 @@ describe('api inbox delivery', () => {
             expect(timeoutResult.value.timedOut).toBe(true);
             expect(timeoutResult.value.agentStatus).toBe('working');
             expect(timeoutResult.value.turn).toBe(7);
-            expect(timeoutResult.value.lastStatus).toBe('still on it');
         }
     });
 

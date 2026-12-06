@@ -46,7 +46,7 @@ describe('shouldNudgeQuietRun', () => {
     it('nudge text covers the three legitimate outcomes', () => {
         expect(CO_AGENT_NUDGE).toContain("type 'report'");
         expect(CO_AGENT_NUDGE).toContain("type 'steer'");
-        expect(CO_AGENT_NUDGE).toContain('set_co_agent_status');
+        expect(CO_AGENT_NUDGE).toContain("type 'steer'");
         expect(CO_AGENT_NUDGE).toContain('does NOT reach your parent');
     });
 });

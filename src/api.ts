@@ -113,14 +113,6 @@ export interface ApiOpts {
     inboxStore?: InboxStore;
 }
 
-/** Result of getCoAgentStatus: raw label value plus parsed JSON when applicable */
-export interface CoAgentStatus {
-    /** Raw label value */
-    raw: string;
-    /** Parsed value if the label was valid JSON, otherwise the raw string */
-    value: unknown;
-}
-
 /** Scope for listCoAgentTerminals */
 export type ListScope = 'all' | 'co-agents' | 'children';
 
@@ -355,7 +347,7 @@ export const CO_AGENT_NUDGE =
     'Reminder: text you print does NOT reach your parent - only message_co_agent_parent does. ' +
     "If the task is fully complete, send your final report via message_co_agent_parent with type 'report'. " +
     "If you need information or approval, ask via message_co_agent_parent with type 'steer' and wait for the reply. " +
-    'If you are deliberately idle (e.g. waiting on something outside this task), publish set_co_agent_status so your parent knows.';
+    "If you are deliberately idle (e.g. waiting on something outside this task), say so via message_co_agent_parent with type 'steer' so your parent knows.";
 
 /** Inputs for the quiet-run nudge decision */
 export interface NudgeState {
@@ -464,9 +456,9 @@ function coAgentPromptPrefix(): string {
         'You are a co-agent. Messages from your parent arrive in your durable inbox ' +
         'and are injected automatically between your turns; an inbound [co-agent-mail] ping means ' +
         'mail is waiting. If you need information or approval, ask your parent via ' +
-        "message_co_agent_parent (type 'steer') and wait for the reply. Publish progress updates " +
-        'with set_co_agent_status. When the task is fully complete, send your final report via ' +
-        "message_co_agent_parent with type 'report' - that is how your parent knows the task is done.\n"
+        "message_co_agent_parent (type 'steer') and wait for the reply. Send interim progress " +
+        "updates via message_co_agent_parent with type 'steer'. When the task is fully complete, " +
+        "send your final report via message_co_agent_parent with type 'report' - that is how your parent knows the task is done.\n"
     );
 }
 
@@ -708,50 +700,6 @@ export async function getCoAgentTerminal(
 }
 
 /**
- * Get the last status reported by a co-agent via the status label.
- * Returns undefined when no status has been set.
- */
-export async function getCoAgentStatus(
-    backendId: string,
-    opts?: ApiOpts
-): Promise<CoAgentResult<CoAgentStatus | undefined>> {
-    const info = await getCoAgentTerminal(backendId, opts);
-    if (!info.ok) return info;
-    const raw = info.value.labels?.[CO_AGENT_LABELS.STATUS];
-    if (raw === undefined) return ok(undefined);
-    let value: unknown;
-    try {
-        value = JSON.parse(raw);
-    } catch {
-        value = raw;
-    }
-    return ok({ raw, value });
-}
-
-/**
- * Set the status label on this terminal (for reporting to a parent),
- * or on an explicit backendId when given.
- */
-export async function setCoAgentStatus(
-    status: unknown,
-    opts?: ApiOpts & { backendId?: string | undefined }
-): Promise<CoAgentResult<void>> {
-    const backendId = opts?.backendId ?? getSelfBackendId();
-    if (!backendId) {
-        return err(
-            'setCoAgentStatus requires running inside a herdr terminal (HC_TERMINAL_ID) or an explicit backendId'
-        );
-    }
-    const raw = typeof status === 'string' ? status : JSON.stringify(status);
-    return resolveBackend(opts).setLabels(
-        { backendId, status: 'running' },
-        {
-            [CO_AGENT_LABELS.STATUS]: raw,
-        }
-    );
-}
-
-/**
  * State snapshot attached to every wait result: lets the parent decide
  * re-wait vs interrupt vs kill from one result instead of re-polling blind.
  */
@@ -769,8 +717,6 @@ export interface WaitSnapshot {
     agentStatus?: string | undefined;
     /** Agent turn count, when reported */
     turn?: number | undefined;
-    /** Last co-agent.status label value, when set */
-    lastStatus?: string | undefined;
 }
 
 /**
@@ -789,7 +735,6 @@ async function buildWaitSnapshot(
             snapshot.state = info.value.state;
             snapshot.agentStatus = info.value.agentStatus;
             snapshot.turn = info.value.turn;
-            snapshot.lastStatus = info.value.labels?.[CO_AGENT_LABELS.STATUS];
         }
     } catch {
         // Outcome-only snapshot
