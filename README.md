@@ -104,6 +104,15 @@ export default function (pi: ExtensionAPI) {
 4. **Message**: `hc send <backendId> <prompt>`
 5. **Close**: `hc kill <backendId>`, then optional `hc read <backendId>`
 
+## Testing
+
+```bash
+npm run check        # format, lint, typecheck, build, unit + reliability tests; run to validate any changes
+npm run soak         # real terminals + real agents; add --children=N, --restart; do not run unless requested
+```
+
+`npm run soak` spawns real co-agents, measures delivery (received/duplicates/cross-talk/latency), and with `--restart` checks that mail queued for a killed terminal still reaches its relaunched replacement. It exits non-zero only on a broken delivery invariant, not on a model that forgets to report.
+
 ## Extending with a custom backend
 
 ```typescript
