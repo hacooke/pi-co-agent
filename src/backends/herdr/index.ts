@@ -59,6 +59,7 @@ export class HerdrBackend implements CoAgentBackend {
             '--name',
             nameResult.value,
             ...(space ? ['--label', `herdr.space=${space}`] : []),
+            ...(params.directory ? ['--cwd', params.directory] : []),
             ...(noParent ? ['--no-parent'] : []),
             ...(noNotify ? ['--no-notify'] : []),
             '--',
