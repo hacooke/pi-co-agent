@@ -17,7 +17,6 @@ const DEFAULT_ACKED_MAX_FILES = 200;
 /** Zero-padding width for seq in filenames (lexicographic == numeric order) */
 const SEQ_PAD_WIDTH = 12;
 /** Counter file holding the highest issued seq hint per agent */
-const SEQ_FILE = '.seq';
 const META_FILE = 'meta.json';
 
 export interface InboxStoreOptions {
@@ -79,8 +78,8 @@ export class InboxStore {
         return path.join(this.agentDir(key), 'leased');
     }
 
-    private seqFilePath(key: string): string {
-        return path.join(this.agentDir(key), SEQ_FILE);
+    private claimsDir(key: string): string {
+        return path.join(this.agentDir(key), 'claims');
     }
 
     private messageFileName(message: InboxMessage): string {
@@ -102,6 +101,7 @@ export class InboxStore {
         await fs.mkdir(this.inboxDir(key), { recursive: true });
         await fs.mkdir(this.leasedDir(key), { recursive: true });
         await fs.mkdir(this.ackedDir(key), { recursive: true });
+        await fs.mkdir(this.claimsDir(key), { recursive: true });
     }
 
     /** Write the spawn record for an agent (overwrites) */
@@ -136,23 +136,35 @@ export class InboxStore {
         return agents;
     }
 
-    /** Highest seq previously issued (hint only; EEXIST retries guard races) */
-    private async seqHint(key: string): Promise<number> {
+    /**
+     * Next sequence candidate: one past the highest retained claim. Claim files
+     * are the sequence ledger — never released, so an earlier sender can never
+     * hand a lower number back to a later one. Claims are GC'd only once their
+     * message is acked (see gcAcked), so numbers are never reused while their
+     * message still exists.
+     */
+    private async nextSeq(key: string): Promise<number> {
+        let entries: string[];
         try {
-            const raw = await fs.readFile(this.seqFilePath(key), 'utf8');
-            const parsed = Number.parseInt(raw, 10);
-            return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+            entries = await fs.readdir(this.claimsDir(key));
         } catch {
-            return 0;
+            return 1;
         }
+        let highest = 0;
+        for (const entry of entries) {
+            const match = /^claim-(\d+)$/.exec(entry);
+            if (match) highest = Math.max(highest, Number.parseInt(match[1]!, 10));
+        }
+        return highest + 1;
     }
 
     /**
-     * Append a message to an agent's inbox. The receiver assigns seq numbers.
-     * Seq uniqueness comes from claim files (`claim-<n>`, O_EXCL): concurrent
-     * senders race on the claim, colliders retry with the next seq. The claim
-     * is released once the message file is written, so a crash between claim
-     * and write can only strand a claim (GC'd as stale), never lose mail.
+     * Append a message to an agent's inbox. Seq numbers come from retained
+     * claim files (`claim-<n>`, O_EXCL): concurrent senders race on the claim
+     * and colliders retry with the next number. Claims are kept as the sequence
+     * ledger (released claims would let a stale hint reissue a used number),
+     * and are GC'd only after their message is acked. A crash between claim and
+     * write can only strand a claim, never lose mail.
      */
     async send(to: string, partial: OutgoingInboxMessage): Promise<InboxMessage> {
         await this.ensureInbox(to);
@@ -164,10 +176,10 @@ export class InboxStore {
             ...partial,
         };
         const inboxDir = this.inboxDir(to);
-        let seq = (await this.seqHint(to)) + 1;
+        let seq = await this.nextSeq(to);
         for (;;) {
             message.seq = seq;
-            const claimPath = path.join(inboxDir, `claim-${seq}`);
+            const claimPath = path.join(this.claimsDir(to), `claim-${seq}`);
             try {
                 await fs.writeFile(claimPath, '', { flag: 'wx' });
             } catch (error: unknown) {
@@ -177,14 +189,9 @@ export class InboxStore {
                 }
                 throw error;
             }
-            // Hold the claim: write the message, release the claim, then hint
+            // The claim stays: it is this message's sequence reservation.
             const file = path.join(inboxDir, this.messageFileName(message));
-            try {
-                await fs.writeFile(file, JSON.stringify(message, null, 2), 'utf8');
-                await fs.writeFile(this.seqFilePath(to), String(seq), 'utf8');
-            } finally {
-                await fs.rm(claimPath, { force: true }).catch(() => {});
-            }
+            await fs.writeFile(file, JSON.stringify(message, null, 2), 'utf8');
             return message;
         }
     }
@@ -374,6 +381,51 @@ export class InboxStore {
             .map(s => s.name);
         for (const name of [...stale, ...overflow]) {
             await fs.rm(path.join(dir, name), { force: true }).catch(() => {});
+        }
+        await this.gcClaims(key, ttlMs);
+    }
+
+    /**
+     * Release sequence reservations whose message no longer exists anywhere.
+     * Live claims (message still in inbox/leased/acked) are never touched, so
+     * numbers cannot be reissued while their message is still around.
+     */
+    private async gcClaims(key: string, ttlMs: number): Promise<void> {
+        const liveSeqs = new Set<number>();
+        for (const dir of [this.inboxDir(key), this.leasedDir(key), this.ackedDir(key)]) {
+            let entries: string[];
+            try {
+                entries = await fs.readdir(dir);
+            } catch {
+                continue;
+            }
+            for (const entry of entries) {
+                const match = /^(\d+)-.*\.json$/.exec(entry);
+                if (match) liveSeqs.add(Number.parseInt(match[1]!, 10));
+            }
+        }
+        const claimsDir = this.claimsDir(key);
+        let claims: string[];
+        try {
+            claims = await fs.readdir(claimsDir);
+        } catch {
+            return;
+        }
+        const nowMs = Date.now();
+        for (const entry of claims) {
+            const match = /^claim-(\d+)$/.exec(entry);
+            if (!match) continue;
+            const seq = Number.parseInt(match[1]!, 10);
+            if (liveSeqs.has(seq)) continue;
+            const claimPath = path.join(claimsDir, entry);
+            try {
+                const stat = await fs.stat(claimPath);
+                // Grace period: a claim is briefly message-less during send()
+                if (nowMs - stat.mtimeMs <= ttlMs) continue;
+                await fs.rm(claimPath, { force: true });
+            } catch {
+                // Raced with another GC
+            }
         }
     }
 }
