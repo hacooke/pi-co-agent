@@ -49,8 +49,12 @@ export function listBackendKinds(): CoAgentBackendKind[] {
  */
 export function createDefaultBackendContext(overrides?: Partial<BackendContext>): BackendContext {
     return {
-        executor: async (args: string[], env?: Record<string, string>, timeoutMs?: number) =>
-            system_executor(args, env, timeoutMs),
+        executor: async (
+            args: string[],
+            env?: Record<string, string>,
+            timeoutMs?: number,
+            signal?: AbortSignal
+        ) => system_executor(args, env, timeoutMs, signal),
         defaultEnv: {},
         defaultCwd: process.cwd(),
         ...overrides,
