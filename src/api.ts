@@ -22,6 +22,8 @@ import {
     type CoAgentBackend,
     type SpawnParams,
     type TerminalInfo,
+    type CoAgentWaitResult,
+    type CoAgentWaitOutcome,
 } from './types.js';
 import type { AgentMeta, InboxMessageType } from './inbox/index.js';
 import {
@@ -59,10 +61,23 @@ export interface SpawnCoAgentParams {
     thinking?: ThinkingLevel;
     /** Additional pi CLI arguments (for discretionary extra args) */
     piArgs?: string[];
-    /** Backend-specific options (e.g., herdr terminal config) */
+    /** Backend-specific options (e.g., herdr terminal config). Merged over the
+     * configured `backendOptions` for the same backend kind. */
     backendOptions?: Record<string, unknown>;
     /** Skip auto-loading the pi-co-agent extension into the child (for bespoke comms) */
     bareHarness?: boolean;
+    /** Durable inbox key of the parent, for spawners that are not themselves
+     * backend terminals (workflow runners, services). When set, this process's
+     * terminal identity is not consulted: the child reports to `parentKey`. */
+    parentKey?: string | undefined;
+    /** Resolved pi executable; defaults to `pi`. */
+    piBinary?: string | undefined;
+    /** Environment forwarded into the child (state root, backend kind, ...),
+     * prepended to the harness command as `env KEY=value ...`. */
+    env?: Record<string, string> | undefined;
+    /** Do not load the user's default extensions. Explicit `extensions` still
+     * load, and the pi-co-agent extension is still added unless `bareHarness`. */
+    noDefaultExtensions?: boolean | undefined;
 }
 
 /**
@@ -77,6 +92,10 @@ export interface MessageCoAgentParams {
     type?: InboxMessageType;
     /** Task correlation id (e.g. the child's terminal name) attached as data */
     taskId?: string;
+    /** Require durable inbox delivery: error instead of falling back to direct
+     * terminal injection when the target has no usable inbox. External
+     * orchestrators use this so a message is never silently typed into a pane. */
+    requireInbox?: boolean | undefined;
 }
 
 /**
@@ -87,6 +106,10 @@ export interface CloseCoAgentParams {
     backendId: string;
     /** Whether to read terminal content after closing */
     readContent?: boolean;
+    /** Authoritative inbox key of the co-agent (from its spawn handle), used
+     * for the close purge. Pass this when the terminal may already be missing:
+     * a pre-kill `getTerminal` cannot derive the key from a vanished terminal. */
+    inboxKey?: string | undefined;
 }
 
 /**
@@ -142,6 +165,12 @@ let inboxStorePromise: Promise<InboxStore> | null = null;
  */
 export function initCoAgentApi(config?: CoAgentConfig): void {
     resolvedConfig = resolveCoAgentConfig(config);
+    // State-root caches are process-scoped: the store promise and the resolved
+    // self key both bake in the old root, so a re-init (tests, window reload
+    // after a config edit) must drop them. Without this, a new stateDir is
+    // silently ignored.
+    inboxStorePromise = null;
+    selfInboxKeyCache = undefined;
     const context = createDefaultBackendContext({
         defaultTimeoutMs: resolvedConfig.defaultTimeoutMs,
         defaultEnv: resolvedConfig.defaultEnv,
@@ -178,6 +207,19 @@ export function getResolvedCoAgentConfig(): ResolvedCoAgentConfig {
  */
 function messageEnvelope(fromAddr: string): string {
     return `[co-agent-msg at=${new Date().toISOString()} from=${fromAddr}]\n`;
+}
+
+/**
+ * Resolve the inbox state root the *resolved config* selects (config
+ * `stateDir` > `PI_CO_AGENT_STATE_DIR` > XDG default). This is the root a
+ * parent must forward to a child; plain `resolveStateRoot()` would ignore a
+ * configured `stateDir` and silently split parent and child mailboxes.
+ * Requires `initCoAgentApi()`.
+ */
+export async function resolveCoAgentStateRoot(opts?: ApiOpts): Promise<string> {
+    // Same resolution the store uses, so a forwarded root can never disagree
+    // with where this process actually writes (and tests can inject a store).
+    return (await getInboxStore(opts)).rootDir;
 }
 
 /**
@@ -293,12 +335,15 @@ export async function collectMailForInjection(
 }
 
 /** Acknowledge collected messages after their injection is committed */
-export async function ackCoAgentMail(messageIds: string[], opts?: ApiOpts): Promise<void> {
-    if (messageIds.length === 0) return;
-    const key = await resolveSelfInboxKey(opts);
-    if (!key) return;
-    const store = await getInboxStore(opts);
-    await store.ack(key, messageIds);
+export async function ackCoAgentMail(
+    messageIds: string[],
+    opts?: ApiOpts
+): Promise<CoAgentResult<void>> {
+    if (messageIds.length === 0) return ok(undefined);
+    const key = await resolveSelfInboxKey(opts).catch(() => undefined);
+    // No inbox: nothing was delivered through this process, nothing to ack.
+    if (!key) return ok(undefined);
+    return ackCoAgentMessages(key, messageIds, opts);
 }
 
 /**
@@ -343,24 +388,32 @@ export async function getSelfSpawnRecord(
  * one).
  */
 export async function drainCoAgentInbox(opts?: ApiOpts): Promise<CoAgentResult<InboxMessage[]>> {
-    const key = await resolveSelfInboxKey(opts);
+    const key = await resolveSelfInboxKey(opts).catch(() => undefined);
     if (!key) {
         return err(
             'Not running inside a backend terminal (no terminal identity available); no inbox to drain.'
         );
     }
-    const store = await getInboxStore(opts);
-    if (!(await store.hasInbox(key))) {
-        return err(
-            'No inbox registered for this terminal. Run register_co_agent (or spawn a co-agent) to receive mail.'
+    try {
+        const store = await getInboxStore(opts);
+        if (!(await store.hasInbox(key))) {
+            return err(
+                'No inbox registered for this terminal. Run register_co_agent (or spawn a co-agent) to receive mail.'
+            );
+        }
+        const received = await receiveCoAgentMessages(key, opts);
+        if (!received.ok) return received;
+        // The tool result IS the delivery, so ack immediately (no lease wait).
+        const acked = await ackCoAgentMessages(
+            key,
+            received.value.map(m => m.id),
+            opts
         );
+        if (!acked.ok) return acked;
+        return ok(received.value);
+    } catch (error) {
+        return err(`drain failed: ${errorText(error)}`);
     }
-    const messages = await store.drain(key);
-    await store.ack(
-        key,
-        messages.map(m => m.id)
-    );
-    return ok(messages);
 }
 
 /**
@@ -369,18 +422,27 @@ export async function drainCoAgentInbox(opts?: ApiOpts): Promise<CoAgentResult<I
  * a previous task's leftovers must not be injected into unrelated work.
  * Returns the number of messages quarantined.
  */
-export async function quarantineCoAgentInbox(opts?: ApiOpts): Promise<number> {
-    const key = await resolveSelfInboxKey(opts);
-    if (!key) return 0;
-    const store = await getInboxStore(opts);
-    if (!(await store.hasInbox(key))) return 0;
-    return store.quarantineInbox(key);
+export async function quarantineCoAgentInbox(opts?: ApiOpts): Promise<CoAgentResult<number>> {
+    const key = await resolveSelfInboxKey(opts).catch(() => undefined);
+    if (!key) return ok(0);
+    try {
+        const store = await getInboxStore(opts);
+        if (!(await store.hasInbox(key))) return ok(0);
+        return ok(await store.quarantineInbox(key));
+    } catch (error) {
+        return err(`quarantine failed: ${errorText(error)}`);
+    }
 }
 
 /** Remove an agent's entire inbox state (used when closing a co-agent) */
-export async function purgeCoAgentInbox(key: string, opts?: ApiOpts): Promise<void> {
-    const store = await getInboxStore(opts);
-    await store.purge(key);
+export async function purgeCoAgentInbox(key: string, opts?: ApiOpts): Promise<CoAgentResult<void>> {
+    try {
+        const store = await getInboxStore(opts);
+        await store.purge(key);
+        return ok(undefined);
+    } catch (error) {
+        return err(`purge failed: ${errorText(error)}`);
+    }
 }
 
 /**
@@ -445,10 +507,27 @@ function coAgentExtensionPath(): string | undefined {
 
 /**
  * Build the pi harness command from spawn parameters.
- * Returns full command array starting with 'pi'.
+ * Returns the full command array: `env K=V ... <piBinary> [flags] -- prompt`.
  */
 export function buildHarnessCommand(params: SpawnCoAgentParams): string[] {
-    const args: string[] = ['pi'];
+    const args: string[] = [];
+
+    // Child environment (inbox state root, backend kind, ...) is forwarded
+    // explicitly: the child must agree with the parent on where mail lives and
+    // which backend owns terminal identity. `env` keeps it shell-free.
+    const envEntries = Object.entries(params.env ?? {});
+    if (envEntries.length > 0) {
+        args.push('env');
+        for (const [key, value] of envEntries) args.push(`${key}=${value}`);
+    }
+
+    args.push(params.piBinary ?? 'pi');
+
+    // User default extensions off; explicit extensions (and the pi-co-agent
+    // extension below) still load.
+    if (params.noDefaultExtensions) {
+        args.push('--no-extensions');
+    }
 
     // Skills (multiple --skill flags)
     for (const skill of params.skills ?? []) {
@@ -515,6 +594,69 @@ function coAgentPromptPrefix(): string {
     );
 }
 
+/** Plain-object check for backend option merging */
+function isOptionRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Merge configured backend options with per-spawn ones, per backend kind.
+ * Config options are the defaults (`{ herdr: { space: 'sp…' } }`); a spawn may
+ * override individual keys without dropping the rest.
+ */
+function mergeBackendOptions(
+    configured: Record<string, unknown> | undefined,
+    perSpawn: Record<string, unknown> | undefined
+): Record<string, unknown> | undefined {
+    if (!configured && !perSpawn) return undefined;
+    const merged: Record<string, unknown> = { ...configured };
+    for (const [kind, value] of Object.entries(perSpawn ?? {})) {
+        const base = merged[kind];
+        merged[kind] =
+            isOptionRecord(base) && isOptionRecord(value) ? { ...base, ...value } : value;
+    }
+    return merged;
+}
+
+/**
+ * Forward the actual inbox root and backend kind to the child unless the
+ * caller already chose them. The critical hand-off: the child must resolve the
+ * same store root and backend as the parent, or reports land in a mailbox
+ * nobody drains (and cross-cwd configs can disagree). Uses the live store's
+ * root (config `stateDir`/env/XDG already applied) rather than asking the
+ * caller to recompute it.
+ */
+async function resolveSpawnEnv(
+    params: SpawnCoAgentParams,
+    backendKind: string,
+    opts?: ApiOpts
+): Promise<Record<string, string> | undefined> {
+    const env: Record<string, string> = { ...params.env };
+    if (!env.PI_CO_AGENT_STATE_DIR) {
+        try {
+            env.PI_CO_AGENT_STATE_DIR = (await getInboxStore(opts)).rootDir;
+        } catch {
+            // No usable store: leave the child env untouched (spawn wiring will
+            // surface the failure separately when a parentKey is set).
+        }
+    }
+    if (!env.PI_CO_AGENT_BACKEND) env.PI_CO_AGENT_BACKEND = backendKind;
+    return Object.keys(env).length > 0 ? env : undefined;
+}
+
+/** Best-effort kill of a child whose reply path could not be wired. */
+async function discardSpawnedChild(
+    backend: CoAgentBackend,
+    handle: CoAgentHandle
+): Promise<string> {
+    try {
+        const killed = await backend.kill(handle);
+        return killed.ok ? 'the terminal was killed' : `cleanup kill failed: ${killed.error}`;
+    } catch (error) {
+        return `cleanup kill failed: ${errorText(error)}`;
+    }
+}
+
 /**
  * Spawn a new co-agent.
  * Pass params, get back handle or error. Non-blocking: returns immediately;
@@ -526,44 +668,116 @@ export async function spawnCoAgentTask(
     opts?: ApiOpts
 ): Promise<CoAgentResult<CoAgentHandle>> {
     const backend = resolveBackend(opts);
-    const defaultCwd = opts?.defaultCwd ?? getResolvedCoAgentConfig().defaultCwd;
-    const parentAddr = getSelfBackendId(opts);
+    const config = getResolvedCoAgentConfig();
+    const defaultCwd = opts?.defaultCwd ?? config.defaultCwd;
+    // Validate the logical parent before launching anything: an invalid key
+    // would otherwise spawn a child with no possible reply path.
+    let parentKey: string | undefined;
+    if (params.parentKey !== undefined) {
+        try {
+            parentKey = sanitizeInboxKey(params.parentKey);
+        } catch (error) {
+            return err(`invalid parentKey: ${errorText(error)}`);
+        }
+    }
+    // A logical parent (external participant) owns the conversation: when one
+    // is supplied, this process's terminal identity is irrelevant (and may not
+    // even exist).
+    const parentAddr = parentKey ? undefined : getSelfBackendId(opts);
     const spawnParams: SpawnParams = {
         name: params.name,
         directory: params.directory ?? defaultCwd,
-        backendOptions: params.backendOptions,
+        backendOptions: mergeBackendOptions(config.backendOptions, params.backendOptions),
     };
     // Protocol preamble only when the child can act on it (extension loaded,
-    // parent known)
-    const promptPrefix = params.bareHarness || !parentAddr ? '' : coAgentPromptPrefix();
-    const harness = buildHarnessCommand({ ...params, prompt: promptPrefix + params.prompt });
+    // and a parent — terminal or logical — to report to)
+    const promptPrefix =
+        params.bareHarness || (!parentAddr && !parentKey) ? '' : coAgentPromptPrefix();
+    const env = await resolveSpawnEnv(params, backend.kind, opts);
+    const harness = buildHarnessCommand({ ...params, prompt: promptPrefix + params.prompt, env });
     const result = await backend.spawn(spawnParams, harness);
     // A successful spawn wires up both sides of the inbox: the child's inbox
     // (created before the child can drain, so early parent messages are never
-    // lost to the direct fallback) and this terminal's own inbox, since from
-    // now on children may report back. The child's spawn record (parent, bare)
-    // replaces backend labels as the machine-local source of spawn-time facts.
-    // All best-effort; direct-send fallback still works if the store is
-    // unavailable.
+    // lost to the direct fallback) and the parent's inbox, since from now on
+    // the child may report back. The child's spawn record (parent, parentKey,
+    // bare) replaces backend labels as the machine-local source of spawn-time
+    // facts.
+    //
+    // With a terminal parent, failures stay best-effort (direct-send fallback
+    // still works). With a logical parent, the spawn record *is* the only reply
+    // route, so a failure is reported instead of leaving the orchestrator
+    // waiting for a report that can never arrive.
     if (result.ok) {
+        const terminalName = result.value.terminalName;
+        if (terminalName) {
+            // Derived once here so callers never recompute the key from a name
+            // the backend may have uniquified.
+            result.value.inboxKey = inboxKeyOf(result.value.backendId, terminalName);
+        }
+        if (parentKey && !result.value.inboxKey) {
+            const cleanup = await discardSpawnedChild(backend, result.value);
+            return err(
+                `spawned ${result.value.backendId} but the backend returned no terminalName, ` +
+                    `so the child has no inbox and cannot report to ${parentKey} (${cleanup}). ` +
+                    `Use a backend that returns terminalName.`
+            );
+        }
+        let wiringError: string | undefined;
         try {
             const store = await getInboxStore(opts);
-            if (result.value.terminalName) {
-                const childKey = inboxKeyOf(result.value.backendId, result.value.terminalName);
+            if (result.value.inboxKey) {
+                const childKey = result.value.inboxKey;
                 await store.ensureInbox(childKey);
                 await store.setMeta(childKey, {
                     ...(parentAddr ? { parent: parentAddr } : {}),
+                    ...(parentKey ? { parentKey } : {}),
                     ...(params.bareHarness ? { bare: true } : {}),
                     spawnedAt: Date.now(),
                 });
             }
-            const selfKey = await resolveSelfInboxKey(opts);
+            const selfKey = parentKey ?? (await resolveSelfInboxKey(opts));
             if (selfKey) await store.ensureInbox(selfKey);
-        } catch {
-            // Best-effort; direct-send fallback still works
+        } catch (error) {
+            wiringError = errorText(error);
+        }
+        if (wiringError !== undefined && parentKey) {
+            const cleanup = await discardSpawnedChild(backend, result.value);
+            return err(
+                `spawned ${result.value.backendId} but could not create its reply path ` +
+                    `(${wiringError}); the child cannot report to ${parentKey} (${cleanup}). ` +
+                    `Fix the state root and retry.`
+            );
         }
     }
     return result;
+}
+
+/** Explain why requireInbox delivery was impossible (never falls through). */
+function requireInboxError(
+    backendId: string,
+    ctx: {
+        targetIsRemote: boolean;
+        info: CoAgentResult<TerminalInfo>;
+        store: InboxStore | undefined;
+        storeError?: string | undefined;
+        targetMeta?: AgentMeta | undefined;
+    }
+): string {
+    if (ctx.targetIsRemote) {
+        return `requireInbox: target ${backendId} is remote; the inbox state root is machine-local, so durable delivery is impossible`;
+    }
+    if (!ctx.store) {
+        const detail = ctx.storeError ? `: ${ctx.storeError}` : '';
+        return `requireInbox: durable inbox store unavailable${detail}`;
+    }
+    if (!ctx.info.ok) {
+        return `requireInbox: cannot resolve target ${backendId}: ${ctx.info.error}`;
+    }
+    const key = inboxKeyOf(ctx.info.value.address, ctx.info.value.name);
+    if (ctx.targetMeta?.bare === true) {
+        return `requireInbox: target ${backendId} is a bare harness with no inbox (${key})`;
+    }
+    return `requireInbox: target ${backendId} has no registered inbox (${key})`;
 }
 
 /**
@@ -576,7 +790,8 @@ export async function spawnCoAgentTask(
  * Falls back to legacy direct injection (sendPrompt with envelope) when the
  * target has no inbox: not found, bare harness (per its spawn record), never
  * registered, remote (machine/t7 — inbox root is machine-local), or no usable
- * state root.
+ * state root. Set `requireInbox` to turn that fallback into an error instead:
+ * external orchestrators must never have a message silently typed into a pane.
  */
 export async function messageCoAgentTask(
     params: MessageCoAgentParams,
@@ -592,30 +807,52 @@ export async function messageCoAgentTask(
     const inboxKey =
         info.ok && !targetIsRemote ? inboxKeyOf(info.value.address, info.value.name) : undefined;
     let store: InboxStore | undefined;
+    let storeError: string | undefined;
     try {
         store = await getInboxStore(opts);
-    } catch {
+    } catch (error) {
         store = undefined;
+        storeError = errorText(error);
     }
     // A bare-harness child cannot drain mail: its spawn record says so (the
     // record replaces the backend label). No record + inbox => normal agent.
     const targetMeta =
         store && inboxKey ? await store.getMeta(inboxKey).catch(() => undefined) : undefined;
 
-    if (store && inboxKey && targetMeta?.bare !== true && (await store.hasInbox(inboxKey))) {
-        // Attach the sender's inbox key so the receiver's ack can post a read
-        // receipt back. External senders without an inbox skip receipts.
-        const fromKey = await resolveSelfInboxKey(opts);
-        const outgoing: OutgoingInboxMessage = {
-            from: getSelfBackendId(opts) ?? 'external',
-            type: params.type ?? 'steer',
-            body: params.prompt,
-            ...(params.taskId ? { taskId: params.taskId } : {}),
-            ...(fromKey ? { fromKey } : {}),
-        };
-        await store.send(inboxKey, outgoing);
+    const inboxUsable =
+        store !== undefined &&
+        inboxKey !== undefined &&
+        targetMeta?.bare !== true &&
+        (await store.hasInbox(inboxKey));
+
+    if (!inboxUsable && params.requireInbox) {
+        return err(
+            requireInboxError(params.backendId, {
+                targetIsRemote,
+                info,
+                store,
+                storeError,
+                targetMeta,
+            })
+        );
+    }
+
+    if (store && inboxKey && inboxUsable) {
+        // One send path for both APIs: the inbox write (message body, sender,
+        // receipt key) lives in `sendCoAgentMessage`.
         // No typed ping: the receiver watches its own inbox directory and wakes
         // itself when the file lands. Nothing is typed into its terminal.
+        const sent = await sendCoAgentMessage(
+            {
+                toKey: inboxKey,
+                from: getSelfBackendId(opts) ?? 'external',
+                type: params.type ?? 'steer',
+                body: params.prompt,
+                ...(params.taskId ? { taskId: params.taskId } : {}),
+            },
+            opts
+        );
+        if (!sent.ok) return sent;
         return ok('inbox');
     }
 
@@ -627,9 +864,261 @@ export async function messageCoAgentTask(
     return ok('direct');
 }
 
+function errorText(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Ensure a durable inbox exists for a participant key, optionally writing its
+ * spawn record. This is the entry point for participants that are not backend
+ * terminals: a workflow runner, a service, or any process that wants durable
+ * mail. Call it before spawning a child so an immediate report cannot race the
+ * inbox creation.
+ */
+export async function ensureCoAgentInbox(
+    key: string,
+    meta?: AgentMeta,
+    opts?: ApiOpts
+): Promise<CoAgentResult<{ key: string }>> {
+    try {
+        const store = await getInboxStore(opts);
+        const sanitized = sanitizeInboxKey(key);
+        await store.ensureInbox(sanitized);
+        if (meta) await store.setMeta(sanitized, meta);
+        return ok({ key: sanitized });
+    } catch (error) {
+        return err(`ensure inbox failed: ${errorText(error)}`);
+    }
+}
+
+/**
+ * Drain a participant's pending messages (leases them, in seq order). The
+ * caller acks after committing: unacked mail redelivers once the lease TTL
+ * expires. Works for any key — terminal-backed or external.
+ *
+ * The batch may include `control` messages (read receipts posted by another
+ * participant's ack). They are not task reports: ack them silently and never
+ * parse/validate them as report payloads.
+ */
+export async function receiveCoAgentMessages(
+    key: string,
+    opts?: ApiOpts
+): Promise<CoAgentResult<InboxMessage[]>> {
+    try {
+        const store = await getInboxStore(opts);
+        return ok(await store.drain(key));
+    } catch (error) {
+        return err(`receive failed: ${errorText(error)}`);
+    }
+}
+
+/**
+ * Acknowledge received messages once their effects are committed. Ack is
+ * idempotent and posts a read receipt to the sender's inbox when it has one.
+ * Returns a typed result instead of throwing, so a runner can retry or log an
+ * ack failure without crashing (commit succeeded but ack failed → leave the
+ * message to redeliver when its lease expires; processing is idempotent).
+ *
+ * The drained batch can contain `control` messages (read receipts). Ack those
+ * silently too, and never treat them as task reports.
+ */
+export async function ackCoAgentMessages(
+    key: string,
+    messageIds: string[],
+    opts?: ApiOpts
+): Promise<CoAgentResult<void>> {
+    if (messageIds.length === 0) return ok(undefined);
+    try {
+        const store = await getInboxStore(opts);
+        await store.ack(key, messageIds);
+        return ok(undefined);
+    } catch (error) {
+        return err(`ack failed: ${errorText(error)}`);
+    }
+}
+
+/**
+ * Parameters for a direct durable-inbox send.
+ */
+export interface SendCoAgentMessageParams {
+    /** Receiver inbox key (terminal name or any participant key) */
+    toKey: string;
+    /** Sender identity for display/routing (terminal address or participant name) */
+    from: string;
+    /** Sender's inbox key, so the receiver's ack can post a read receipt */
+    fromKey?: string | undefined;
+    /** Message kind */
+    type: InboxMessageType;
+    /** Message content */
+    body: string;
+    /** Optional correlation id tying the message to a spawned task */
+    taskId?: string | undefined;
+    /** Optional id of the message this one answers */
+    replyTo?: string | undefined;
+}
+
+/**
+ * Send a message to a participant key over the durable inbox.
+ *
+ * Unlike `messageCoAgentTask` this never falls back to typing into a terminal:
+ * the key is a mailbox, not a backend address. Sending to a key with no inbox
+ * creates one (the recipient will see the mail when it next drains).
+ */
+export async function sendCoAgentMessage(
+    params: SendCoAgentMessageParams,
+    opts?: ApiOpts
+): Promise<CoAgentResult<MessageDelivery>> {
+    try {
+        const store = await getInboxStore(opts);
+        // Attach the sender's inbox key so the receiver's ack can post a read
+        // receipt back. External senders without an inbox skip receipts.
+        const fromKey = params.fromKey ?? (await resolveSelfInboxKey(opts));
+        const outgoing: OutgoingInboxMessage = {
+            from: params.from,
+            type: params.type,
+            body: params.body,
+            ...(params.taskId ? { taskId: params.taskId } : {}),
+            ...(params.replyTo ? { replyTo: params.replyTo } : {}),
+            ...(fromKey ? { fromKey } : {}),
+        };
+        await store.send(params.toKey, outgoing);
+        return ok('inbox');
+    } catch (error) {
+        return err(`inbox send failed: ${errorText(error)}`);
+    }
+}
+
+/**
+ * Parameters for a child's reply to its parent.
+ */
+export interface MessageCoAgentParentParams {
+    /** Message content */
+    prompt: string;
+    /** Message kind (default 'steer'; use 'report' for the final task report) */
+    type?: 'steer' | 'report' | undefined;
+    /** Task correlation id (defaults to this agent's inbox key) */
+    taskId?: string | undefined;
+}
+
+/** Bounded spawn-record lookup retry (the parent writes the record right
+ * after spawn, so a very fast child can beat it). */
+export interface SpawnRecordLookupOptions {
+    attempts?: number | undefined;
+    delayMs?: number | undefined;
+}
+
+const DEFAULT_SPAWN_RECORD_ATTEMPTS = 6;
+const DEFAULT_SPAWN_RECORD_DELAY_MS = 100;
+
+function sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Spawn record of this process, retried for a short bounded window: the parent
+ * writes the record immediately after spawn, so a child's first turn can race
+ * the write. Retrying only makes sense inside a terminal; external processes
+ * have no spawn record to wait for. Used by the reply helper and by the
+ * extension's child-activation/nudge detection (same race).
+ */
+export async function getSelfSpawnRecordWithRetry(
+    opts?: ApiOpts & { spawnRecordRetry?: SpawnRecordLookupOptions }
+): Promise<{ key: string; meta: AgentMeta } | undefined> {
+    if (!getSelfBackendId(opts)) return undefined;
+    const attempts = Math.max(1, opts?.spawnRecordRetry?.attempts ?? DEFAULT_SPAWN_RECORD_ATTEMPTS);
+    const delayMs = Math.max(0, opts?.spawnRecordRetry?.delayMs ?? DEFAULT_SPAWN_RECORD_DELAY_MS);
+    let record = await getSelfSpawnRecord(opts);
+    for (let attempt = 1; attempt < attempts && !record; attempt++) {
+        if (delayMs > 0) await sleep(delayMs);
+        record = await getSelfSpawnRecord(opts);
+    }
+    return record;
+}
+
+/**
+ * Child-side reply helper. Routes to `meta.parentKey` when the spawn record
+ * carries one (external participant parent), otherwise to the terminal parent
+ * via `messageCoAgentTask`. Task correlation defaults to this agent's inbox key
+ * (one task per spawn).
+ */
+export async function messageCoAgentParent(
+    params: MessageCoAgentParentParams,
+    opts?: ApiOpts & { spawnRecordRetry?: SpawnRecordLookupOptions }
+): Promise<CoAgentResult<MessageDelivery>> {
+    const spawned = await getSelfSpawnRecordWithRetry(opts);
+    if (!spawned) {
+        return err(
+            'Parent unknown: this terminal has no spawn record (only spawned co-agents can reply).'
+        );
+    }
+    const selfKey = spawned.key;
+    const type = params.type ?? 'steer';
+    const taskId = params.taskId ?? selfKey;
+    const from = getSelfBackendId(opts) ?? selfKey;
+    const parentKey = spawned.meta.parentKey;
+    if (parentKey) {
+        return sendCoAgentMessage(
+            {
+                toKey: parentKey,
+                from,
+                fromKey: selfKey,
+                type,
+                body: params.prompt,
+                taskId,
+            },
+            opts
+        );
+    }
+    const parentAddr = spawned.meta.parent;
+    if (parentAddr) {
+        return messageCoAgentTask(
+            { backendId: parentAddr, prompt: params.prompt, type, taskId },
+            opts
+        );
+    }
+    return err(
+        "Parent unknown: this terminal's spawn record names no parent (only spawned co-agents can reply)."
+    );
+}
+
+/** Handle derived from a post-kill terminal observation. */
+function identityFromTerminal(backendId: string, info: TerminalInfo): CoAgentHandle {
+    return {
+        backendId,
+        ...(info.agent ? { workerId: info.agent } : {}),
+        ...(info.name ? { terminalName: info.name } : {}),
+        status:
+            info.state === 'finished'
+                ? info.reason === 'killed'
+                    ? 'killed'
+                    : 'finished'
+                : 'unknown',
+    };
+}
+
+/** Purge a closed agent's inbox; non-fatal because the terminal is already gone. */
+async function purgeClosedInbox(key: string | undefined, opts?: ApiOpts): Promise<void> {
+    if (!key) return;
+    try {
+        await purgeCoAgentInbox(key, opts);
+    } catch {
+        // Non-fatal: the terminal is closed, retention will eventually clean up.
+    }
+}
+
 /**
  * Close a co-agent (kill and optionally read output).
  * Cancels/kills the co-agent and returns its final status.
+ *
+ * Idempotent: closing a terminal that is already gone/finished is a success,
+ * not a fatal error. The kill outcome is decided *first*; the child's inbox is
+ * purged only when the terminal is provably closed (kill ok, finished, or
+ * definitely missing). A failed kill on a still-live terminal returns the kill
+ * error and leaves the inbox, leased mail, and spawn record intact — the child
+ * may still be running and may still report.
+ *
+ * Pass `inboxKey` (the spawn handle's key) when the terminal may already be
+ * missing, so the purge is still possible.
  */
 export async function closeCoAgentTask(
     params: CloseCoAgentParams,
@@ -641,30 +1130,61 @@ export async function closeCoAgentTask(
         status: 'running',
     };
 
-    // Capture the inbox key before the kill: it keys the inbox to purge
+    let explicitInboxKey: string | undefined;
+    if (params.inboxKey !== undefined) {
+        try {
+            explicitInboxKey = sanitizeInboxKey(params.inboxKey);
+        } catch (error) {
+            return err(`invalid inboxKey: ${errorText(error)}`);
+        }
+    }
+
+    // Capture the inbox key before the kill: it keys the inbox to purge. A
+    // terminal that is already gone yields no key, hence the explicit override.
     const infoBeforeKill = await backend.getTerminal(handle);
-    const closedInboxKey = infoBeforeKill.ok
+    const inboxKeyBeforeKill = infoBeforeKill.ok
         ? inboxKeyOf(infoBeforeKill.value.address, infoBeforeKill.value.name)
         : undefined;
+    const closedInboxKey = explicitInboxKey ?? inboxKeyBeforeKill;
 
     const killResult = await backend.kill(handle);
-    if (!killResult.ok) {
-        return killResult;
-    }
 
-    // Get final identity after cancel
-    const finalIdentityResult = await backend.getIdentity(handle);
-    if (!finalIdentityResult.ok) {
-        return finalIdentityResult;
-    }
-
-    // Purge the closed agent's inbox state (pending + acked)
-    if (closedInboxKey) {
-        try {
-            await purgeCoAgentInbox(closedInboxKey, opts);
-        } catch {
-            // Non-fatal: the terminal is dead either way
+    let finalIdentity: CoAgentHandle;
+    if (killResult.ok) {
+        // Kill succeeded: the terminal is closed, so its mail must not linger.
+        await purgeClosedInbox(closedInboxKey, opts);
+        const finalIdentityResult = await backend.getIdentity(handle);
+        if (!finalIdentityResult.ok) return finalIdentityResult;
+        finalIdentity = finalIdentityResult.value;
+    } else {
+        // Purge only on a positive closed signal: `finished` from getTerminal, or a
+        // finished/killed/not_found identity. Any other state (`restarting`,
+        // `starting`, unknown backend states) keeps mail/meta so a retry cannot
+        // destroy a live child's reply path.
+        const after = await backend.getTerminal(handle);
+        if (after.ok && after.value.state === 'live') return killResult;
+        if (after.ok && after.value.state === 'finished') {
+            finalIdentity = identityFromTerminal(params.backendId, after.value);
+        } else {
+            const identity = await backend.getIdentity(handle);
+            if (
+                identity.ok &&
+                (identity.value.status === 'not_found' ||
+                    identity.value.status === 'finished' ||
+                    identity.value.status === 'killed')
+            ) {
+                finalIdentity = identity.value;
+            } else {
+                const stateDetail = after.ok ? `state ${after.value.state}` : after.error;
+                const identityDetail = identity.ok
+                    ? `identity status ${identity.value.status}`
+                    : `identity error ${identity.error}`;
+                return err(
+                    `${killResult.error}; close state unknown (${stateDetail}; ${identityDetail})`
+                );
+            }
         }
+        await purgeClosedInbox(closedInboxKey, opts);
     }
 
     let content: string | undefined;
@@ -678,7 +1198,7 @@ export async function closeCoAgentTask(
     return {
         ok: true,
         value: {
-            identity: finalIdentityResult.value,
+            identity: finalIdentity,
             content,
         },
     };
@@ -733,6 +1253,42 @@ export async function listCoAgentTerminals(
 }
 
 /**
+ * List co-agent terminals spawned by a logical participant (spawn record
+ * `parentKey`), e.g. a workflow runner that is not a backend terminal.
+ * Unlike the `children` scope this needs no terminal identity: the parent is
+ * just a durable inbox key.
+ */
+export async function listCoAgentChildren(
+    parentKey: string,
+    opts?: ApiOpts
+): Promise<CoAgentResult<TerminalInfo[]>> {
+    let key: string;
+    try {
+        key = sanitizeInboxKey(parentKey);
+    } catch (error) {
+        return err(`invalid parentKey: ${errorText(error)}`);
+    }
+    const backend = resolveBackend(opts);
+    const result = await backend.listTerminals();
+    if (!result.ok) return result;
+    try {
+        const store = await getInboxStore(opts);
+        const childKeys = new Set(
+            (await store.listAgents())
+                .filter(({ meta }) => meta.parentKey === key)
+                .map(({ key: childKey }) => childKey)
+        );
+        if (childKeys.size === 0) return ok([]);
+        // Spawn records are authoritative: a backend may name children without
+        // the co-agent prefix (inboxKeyOf then yields `inbox-<address>`), and
+        // reconciliation must still see them.
+        return ok(result.value.filter(t => childKeys.has(inboxKeyOf(t.address, t.name))));
+    } catch (error) {
+        return err(`list children failed: ${errorText(error)}`);
+    }
+}
+
+/**
  * Get full terminal info (including labels when supported) for a co-agent.
  */
 export async function getCoAgentTerminal(
@@ -742,19 +1298,31 @@ export async function getCoAgentTerminal(
     return resolveBackend(opts).getTerminal({ backendId, status: 'running' });
 }
 
+/** How a wait ended: the flag a runner must branch on. */
+export type WaitKind = 'success' | 'timeout' | 'fault' | 'aborted' | 'interrupted';
+
 /**
  * State snapshot attached to every wait result: lets the parent decide
  * re-wait vs interrupt vs kill from one result instead of re-polling blind.
  */
 export interface WaitSnapshot {
-    /** True when the wait did not observe the agent stopping working: it timed
-     * out or the backend wait failed (stderr is not preserved on the snapshot
-     * path; the tool text carries the framing). False when aborted by user
-     * input. */
+    /** Outcome class. `timeout` means the wait slice ended normally and the
+     * agent may still be working (re-wait); `fault` means the backend failed
+     * (do not loop forever — surface the error); `aborted`/`interrupted` mean
+     * the wait was cancelled, not that the agent stopped. */
+    kind: WaitKind;
+    /** Derived from `kind`: true for `timeout` and `fault`, when the wait did
+     * not observe the agent stopping. False for success and for aborts. */
     timedOut: boolean;
     /** True when the wait was aborted by user input (steering pause); the
      * agent had not necessarily stopped working — re-wait after handling */
     interruptedByUser: boolean;
+    /** True when the wait was aborted by the caller-supplied AbortSignal
+     * (workflow node timeout, run cancellation). Distinct from `timedOut`. */
+    aborted?: boolean | undefined;
+    /** Backend failure text, preserved so a permanent fault is distinguishable
+     * from a plain timeout. Absent on success. */
+    error?: string | undefined;
     /** Terminal state (live/finished/...) */
     state?: string | undefined;
     /** Ingested agent working state (working/idle/done), when reported */
@@ -763,13 +1331,34 @@ export interface WaitSnapshot {
     turn?: number | undefined;
 }
 
+/** Wait outcome fields before the terminal snapshot is merged in. The legacy
+ * booleans are derived from `kind` in one place so they cannot drift. */
+interface WaitOutcome {
+    kind: WaitKind;
+    timedOut: boolean;
+    interruptedByUser: boolean;
+    aborted?: boolean | undefined;
+    error?: string | undefined;
+}
+
+/** Build a consistent outcome: `kind` is authoritative, booleans derive from it. */
+function waitOutcome(kind: WaitKind, error?: string | undefined): WaitOutcome {
+    return {
+        kind,
+        timedOut: kind === 'timeout' || kind === 'fault',
+        interruptedByUser: kind === 'interrupted',
+        ...(kind === 'aborted' ? { aborted: true } : {}),
+        ...(error !== undefined ? { error } : {}),
+    };
+}
+
 /**
  * Build the wait snapshot from the terminal's current info. Errors degrade to
  * an outcome-only snapshot — the outcome itself is still valid.
  */
 async function buildWaitSnapshot(
     backendId: string,
-    outcome: { timedOut: boolean; interruptedByUser: boolean },
+    outcome: WaitOutcome,
     opts?: ApiOpts
 ): Promise<WaitSnapshot> {
     const snapshot: WaitSnapshot = { ...outcome };
@@ -784,6 +1373,81 @@ async function buildWaitSnapshot(
         // Outcome-only snapshot
     }
     return snapshot;
+}
+
+const WAIT_OUTCOMES: ReadonlySet<string> = new Set<CoAgentWaitOutcome>([
+    'completed',
+    'timeout',
+    'fault',
+    'aborted',
+]);
+
+/**
+ * Normalize a backend wait result. The typed outcome is the contract; a
+ * legacy 0.1-shaped `{ ok: false }` (or any malformed/undefined result) is a
+ * permanent fault, never a silent successful stop.
+ */
+function normalizeWaitResult(value: unknown): CoAgentWaitResult {
+    if (typeof value === 'object' && value !== null) {
+        const candidate = value as { outcome?: unknown; error?: unknown; ok?: unknown };
+        if (typeof candidate.outcome === 'string' && WAIT_OUTCOMES.has(candidate.outcome)) {
+            return {
+                outcome: candidate.outcome as CoAgentWaitOutcome,
+                ...(typeof candidate.error === 'string' ? { error: candidate.error } : {}),
+            };
+        }
+        // Backward compatibility with the pre-typed `{ ok, value/error }` shape.
+        if (candidate.ok === true) return { outcome: 'completed' };
+        if (candidate.ok === false) {
+            return {
+                outcome: 'fault',
+                error:
+                    typeof candidate.error === 'string'
+                        ? candidate.error
+                        : 'backend wait returned a failed legacy result',
+            };
+        }
+    }
+    return { outcome: 'fault', error: 'backend wait returned a malformed result' };
+}
+
+/** Race a backend wait against an abort so a signal resolves the caller even
+ * when a backend ignores it. The backend still receives the signal itself, so
+ * its subprocess is cancelled; this is only a promptness guarantee. Abort
+ * resolution is deferred one microtask so a backend that settles on the same
+ * abort event keeps its own failure text. */
+async function raceWaitWithAbort(
+    promise: Promise<CoAgentWaitResult>,
+    signal: AbortSignal
+): Promise<{ kind: 'result'; result: CoAgentWaitResult } | { kind: 'aborted' }> {
+    if (signal.aborted) {
+        // The backend call was already started by the caller. Consume a
+        // rejection so an already-aborted wait cannot crash the process after
+        // returning the documented aborted snapshot.
+        void promise.catch(() => {});
+        return { kind: 'aborted' };
+    }
+    return new Promise(resolve => {
+        const onAbort = (): void => {
+            queueMicrotask(() => resolve({ kind: 'aborted' }));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+            result => {
+                signal.removeEventListener('abort', onAbort);
+                resolve({ kind: 'result', result });
+            },
+            error => {
+                signal.removeEventListener('abort', onAbort);
+                // Backend methods return a typed outcome rather than throwing;
+                // transport throws degrade to a fault instead of escaping.
+                resolve({
+                    kind: 'result',
+                    result: { outcome: 'fault', error: errorText(error) },
+                });
+            }
+        );
+    });
 }
 
 /** AbortControllers of in-flight waits, for the steering-pause hook */
@@ -806,37 +1470,64 @@ export function pauseActiveWaits(): number {
  * Wait until a co-agent's program stops working (idle or finished).
  * Blocks up to timeoutMs (default: configured defaultTimeoutMs).
  *
- * Returns a WaitSnapshot in all cases — including timeout and steering pause
- * (user input aborts the wait; see pauseActiveWaits) — so the parent always
- * gets enough context to decide re-wait vs interrupt vs kill.
+ * Returns a WaitSnapshot in all cases — including timeout, steering pause
+ * (user input aborts the wait; see pauseActiveWaits), and caller cancellation
+ * via `opts.signal` — so the parent always gets enough context to decide
+ * re-wait vs interrupt vs kill. A caller abort resolves promptly and sets
+ * `aborted: true`; backend failures keep their text in `error` and use the
+ * backend's typed `outcome`, so a permanent fault is not retried like a timeout.
  */
 export async function waitForCoAgent(
     backendId: string,
-    opts?: ApiOpts & { timeoutMs?: number | undefined }
+    opts?: ApiOpts & { timeoutMs?: number | undefined; signal?: AbortSignal | undefined }
 ): Promise<CoAgentResult<WaitSnapshot>> {
     const controller = new AbortController();
     activeWaitControllers.add(controller);
+    const callerSignal = opts?.signal;
+    let callerAborted = callerSignal?.aborted ?? false;
+    const abortFromCaller = (): void => {
+        callerAborted = true;
+        controller.abort();
+    };
+    if (callerSignal?.aborted) abortFromCaller();
+    else callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
     try {
-        const result = await resolveBackend(opts).waitFor(
-            { backendId, status: 'running' },
-            { timeoutMs: opts?.timeoutMs, signal: controller.signal }
+        const raced = await raceWaitWithAbort(
+            resolveBackend(opts).waitFor(
+                { backendId, status: 'running' },
+                { timeoutMs: opts?.timeoutMs, signal: controller.signal }
+            ),
+            controller.signal
         );
-        if (result.ok) {
+
+        if (raced.kind === 'aborted') {
             return ok(
                 await buildWaitSnapshot(
                     backendId,
-                    { timedOut: false, interruptedByUser: false },
+                    callerAborted
+                        ? waitOutcome('aborted', 'wait aborted by caller signal')
+                        : waitOutcome('interrupted', 'wait aborted by user input'),
                     opts
                 )
             );
         }
-        const snapshot = await buildWaitSnapshot(
-            backendId,
-            { timedOut: !controller.signal.aborted, interruptedByUser: controller.signal.aborted },
-            opts
-        );
-        return ok(snapshot);
+
+        const result = normalizeWaitResult(raced.result);
+        if (result.outcome === 'completed') {
+            return ok(await buildWaitSnapshot(backendId, waitOutcome('success'), opts));
+        }
+
+        // A caller/steering abort wins over the backend outcome: the wait was
+        // cancelled, not necessarily the agent. Otherwise trust the backend's
+        // typed outcome (timeout vs fault) instead of parsing its text.
+        const kind: WaitKind = callerAborted
+            ? 'aborted'
+            : controller.signal.aborted
+              ? 'interrupted'
+              : result.outcome;
+        return ok(await buildWaitSnapshot(backendId, waitOutcome(kind, result.error), opts));
     } finally {
+        callerSignal?.removeEventListener('abort', abortFromCaller);
         activeWaitControllers.delete(controller);
     }
 }

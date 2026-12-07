@@ -29,12 +29,13 @@ import {
     collectMailForInjection,
     ackCoAgentMail,
     pauseActiveWaits,
-    getSelfSpawnRecord,
+    getSelfSpawnRecordWithRetry,
     resolveSelfInboxKey,
     getInboxStore,
     shouldNudgeQuietRun,
     CO_AGENT_DOORBELL,
     CO_AGENT_NUDGE,
+    type SpawnRecordLookupOptions,
 } from '../index.js';
 
 /** Custom message type used for injected inbox mail */
@@ -48,12 +49,40 @@ const MAIL_CUSTOM_TYPE = 'co-agent-mail';
  * is exactly the case the nudge exists for.
  */
 const CO_AGENT_COMMS_TOOL_NAMES = new Set(['message_co_agent', 'message_co_agent_parent']);
+// Deferred: make the report tool / comms set configurable so pi-workflows
+// `workflow_status` children are not nudged after they already reported.
 
-export default function (pi: ExtensionAPI) {
+/** Bounded session-start retry for the child's spawn record */
+interface SpawnRecordRetrySettings {
+    attempts: number;
+    delayMs: number;
+}
+
+const DEFAULT_SESSION_START_RETRY: SpawnRecordRetrySettings = {
+    attempts: 4,
+    delayMs: 100,
+};
+
+/** Tri-state child detection: unknown is the only state worth a later look. */
+type ChildPathState = 'unknown' | 'active' | 'inactive';
+
+/** Options for tests/tuning; production uses the defaults. */
+export interface CoAgentExtensionOptions {
+    /** Override the bounded session-start spawn-record retry */
+    spawnRecordRetry?: SpawnRecordLookupOptions | undefined;
+}
+
+export default function (pi: ExtensionAPI, options: CoAgentExtensionOptions = {}) {
     // Session-scoped nudge bookkeeping
     let coAgentToolUsedSinceLastSettle = false;
     let quietRunNudgesSent = 0;
-    let selfIsSpawnedCoAgent: boolean | undefined;
+    /** Resolved once at session start; `unknown` gets one cheap settle re-check */
+    let childPathState: ChildPathState = 'unknown';
+    let settleRecheckUsed = false;
+    const sessionStartRetry: SpawnRecordRetrySettings = {
+        attempts: options.spawnRecordRetry?.attempts ?? DEFAULT_SESSION_START_RETRY.attempts,
+        delayMs: options.spawnRecordRetry?.delayMs ?? DEFAULT_SESSION_START_RETRY.delayMs,
+    };
     /** When this session started; mail older than this predates the session */
     let sessionStartedAt: number | undefined;
     /** Session context, for user-visible notices */
@@ -187,24 +216,15 @@ export default function (pi: ExtensionAPI) {
         // (or fork) in the same terminal would otherwise inherit a previous
         // task's undrained mail. Quarantine it instead of deleting it.
         if (event.reason === 'new' || event.reason === 'fork') {
-            await quarantineCoAgentInbox().catch(() => 0);
+            await quarantineCoAgentInbox();
         }
         await armInboxWatch();
         // Spawned children get their receive path (reply + drain) active from
         // turn 1 — no unlock step in the child's critical path. Detection is
-        // the spawn record written by the parent next to the child's inbox;
-        // resolving it needs no subprocess and completes long before the
-        // child's first model turn.
-        try {
-            const spawned = await getSelfSpawnRecord();
-            // Only children with a known parent get the reply path; a
-            // parentless spawn (external spawner) has nobody to reply to.
-            if (spawned?.meta.parent) {
-                activateTools(pi, ['message_co_agent_parent', 'drain_inbox']);
-            }
-        } catch {
-            // Degraded: child tools stay locked; direct-send fallback still works
-        }
+        // the spawn record written by the parent next to the child's inbox.
+        // The write races the child's first turn, so this is the one place
+        // that pays a bounded retry.
+        await initializeChildReplyPath();
     });
 
     // Run state: mail must not be injected mid-run (settle handles that), and a
@@ -220,7 +240,8 @@ export default function (pi: ExtensionAPI) {
     });
 
     // A register/spawn call can create this session's inbox mid-run; arm the
-    // watcher as soon as the tool that did it returns.
+    // watcher as soon as the tool that did it returns. No spawn-record lookup:
+    // that retry belongs to session_start, not the hot path.
     pi.on('tool_result', async () => {
         await armInboxWatch();
     });
@@ -241,14 +262,48 @@ export default function (pi: ExtensionAPI) {
         pauseActiveWaits();
     });
 
-    /** Spawned co-agent with a known parent? Resolved lazily, cached. */
-    async function detectSpawnedCoAgent(): Promise<boolean> {
-        if (selfIsSpawnedCoAgent !== undefined) return selfIsSpawnedCoAgent;
-        const record = await getSelfSpawnRecord().catch(() => undefined);
+    /** One spawn-record lookup, classified into the tri-state cache. */
+    async function lookupChildPath(attempts: number, delayMs: number): Promise<ChildPathState> {
+        const record = await getSelfSpawnRecordWithRetry({
+            spawnRecordRetry: { attempts, delayMs },
+        }).catch(() => undefined);
+        if (!record) return 'unknown';
         // A parentless spawn (external spawner) writes a record without a
-        // parent: nobody to nudge reporting towards.
-        selfIsSpawnedCoAgent = record?.meta.parent !== undefined;
-        return selfIsSpawnedCoAgent;
+        // parent: nobody to nudge or reply to. That is a terminal negative.
+        return record.meta.parent !== undefined || record.meta.parentKey !== undefined
+            ? 'active'
+            : 'inactive';
+    }
+
+    /** Apply a lookup result; activates the reply tools once, never re-activates. */
+    function applyChildPath(state: ChildPathState): boolean {
+        if (state === 'active' && childPathState !== 'active') {
+            childPathState = 'active';
+            activateTools(pi, ['message_co_agent_parent', 'drain_inbox']);
+        } else if (state === 'inactive') {
+            childPathState = 'inactive';
+        }
+        return childPathState === 'active';
+    }
+
+    /** session_start: the only path that pays the bounded retry. */
+    async function initializeChildReplyPath(): Promise<boolean> {
+        if (childPathState !== 'unknown') return childPathState === 'active';
+        return applyChildPath(
+            await lookupChildPath(sessionStartRetry.attempts, sessionStartRetry.delayMs)
+        );
+    }
+
+    /** Spawned co-agent with a known parent? No recurring event polling: at
+     * most one cheap re-check while the record is still `unknown`. */
+    async function detectSpawnedCoAgent(): Promise<boolean> {
+        if (childPathState === 'active') return true;
+        if (childPathState === 'inactive') return false;
+        if (settleRecheckUsed) return false;
+        settleRecheckUsed = true;
+        const found = applyChildPath(await lookupChildPath(1, 0));
+        if (childPathState === 'unknown') childPathState = 'inactive';
+        return found;
     }
 
     // Legacy safety net: older builds woke agents by typing a marker into the

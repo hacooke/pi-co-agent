@@ -146,8 +146,12 @@ describe('api', () => {
         // Harness command passed through after the separator -- (first exact '--' element;
         // the harness args contain their own inner '--' later)
         const harness = runCmd!.slice(runCmd!.indexOf('--') + 1);
-        expect(harness[0]).toBe('pi');
-        expect(harness).toContain('my-skill');
+        // The state root is forwarded as an `env KEY=value` prefix before pi.
+        const piIndex = harness.indexOf('pi');
+        expect(piIndex).toBeGreaterThan(0);
+        expect(harness[0]).toBe('env');
+        expect(harness[1]).toBe(`PI_CO_AGENT_STATE_DIR=${stateDir}`);
+        expect(harness.slice(piIndex)).toContain('my-skill');
         expect(harness.at(-1)).toBe('Do the task');
     });
 
@@ -401,7 +405,7 @@ describe('api', () => {
         }
     });
 
-    it('task functions accept an injected fake backend without init', async () => {
+    it('task functions accept an injected fake backend (config is process-scoped)', async () => {
         const calls: string[] = [];
         const fakeBackend: CoAgentBackend = {
             kind: 'fake',
@@ -425,7 +429,7 @@ describe('api', () => {
             }),
             waitFor: async () => {
                 calls.push('wait');
-                return { ok: true, value: undefined };
+                return { outcome: 'completed' as const };
             },
             interrupt: async () => ({ ok: true, value: undefined }),
             kill: async () => {
@@ -435,6 +439,8 @@ describe('api', () => {
             listTerminals: async () => ({ ok: true, value: [] }),
         };
         const fakeOpts: ApiOpts = { backend: fakeBackend };
+        // Explicit and order-independent: spawn reads the resolved config.
+        initCoAgentApi({ backend: 'herdr' });
 
         await spawnCoAgentTask(baseParams, fakeOpts);
         await messageCoAgentTask({ backendId: 'x', prompt: 'p' }, fakeOpts);

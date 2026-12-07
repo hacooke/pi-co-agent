@@ -30,7 +30,7 @@ export default function (pi: ExtensionAPI) {
 }
 ```
 
-`initCoAgentApi(config?)` accepts an override object and throws nothing; `getCoAgentBackend()` and `getResolvedCoAgentConfig()` throw if it was never called.
+`initCoAgentApi(config?)` accepts an override object and throws nothing; `getCoAgentBackend()` and `getResolvedCoAgentConfig()` throw if it was never called. Re-initialising drops the cached inbox store and self key, so a new `stateDir` takes effect (use one init per runner process in production).
 
 ```typescript
 interface CoAgentConfig {
@@ -47,32 +47,53 @@ Resolution order: explicit argument → env → project `.pi/co-agent.json` → 
 
 ## Core functions
 
-All return `CoAgentResult<T>` — `{ ok: true, value: T }` or `{ ok: false, error: string }`.
+Every fallible operation returns `CoAgentResult<T>` — `{ ok: true, value: T }` or
+`{ ok: false, error: string }`. That includes the whole inbox family (`receiveCoAgentMessages`,
+`ackCoAgentMessages`, `ackCoAgentMail`, `quarantineCoAgentInbox`, `purgeCoAgentInbox`), so a runner
+retries or logs a failure instead of catching an exception mid-flight.
 
-| Function                                            | Purpose                                                        |
-| --------------------------------------------------- | -------------------------------------------------------------- |
-| `spawnCoAgentTask(params, opts?)`                   | Spawn a child; returns immediately with its handle             |
-| `messageCoAgentTask(params, opts?)`                 | Send a message; resolves to `'inbox'` or `'direct'`            |
-| `waitForCoAgent(backendId, opts?)`                  | Block until the target stops working; returns a snapshot       |
-| `interruptCoAgent(backendId, opts?)`                | Press stop; the agent stays alive for steering                 |
-| `closeCoAgentTask(params, opts?)`                   | Kill (and optionally read output); purges the inbox            |
-| `getCoAgentTerminal(backendId, opts?)`              | Terminal info: state, agentStatus, turn, name                  |
-| `listCoAgentTerminals(opts?)`                       | Scope `'all' \| 'co-agents' \| 'children'`                     |
-| `registerCoAgentSelf(opts?)`                        | Create this terminal's inbox (receive mail)                    |
-| `drainCoAgentInbox(opts?)`                          | Consume and ack this terminal's mail manually                  |
-| `collectMailForInjection(opts?)`                    | Drain + format + ack control mail; the delivery decision point |
-| `ackCoAgentMail(messageIds, opts?)`                 | Ack after committing an injection                              |
-| `quarantineCoAgentInbox(opts?)`                     | Move undrained mail to `stale/` (fresh-session semantics)      |
-| `purgeCoAgentInbox(key, opts?)`                     | Delete an agent's inbox state                                  |
-| `getSelfBackendId(opts?)`                           | This process's terminal address, if any                        |
-| `resolveSelfInboxKey(opts?)`                        | This process's inbox key (cached per address)                  |
-| `getSelfSpawnRecord(opts?)`                         | `{ key, meta }` when this terminal was spawned by a parent     |
-| `inboxKeyOf(address, name?)`                        | Derive an inbox key from terminal identity                     |
-| `getInboxStore(opts?)`                              | The `InboxStore` instance                                      |
-| `setSessionStartedAt(ms)` / `getSessionStartedAt()` | Mark when the session began (mail ageing)                      |
-| `pauseActiveWaits()`                                | Abort in-flight waits (what user input does)                   |
-| `shouldNudgeQuietRun(state)`                        | Quiet-run nudge decision (pure)                                |
-| `buildHarnessCommand(params)`                       | The `pi … -- prompt` argv for a child                          |
+Only three calls still return plain values, and all are intentionally non-fallible in practice:
+`getInboxStore`, `resolveSelfInboxKey` and `getResolvedCoAgentConfig` throw solely when
+`initCoAgentApi()` was never called. Treat any throw from them as a programmer error, not a runtime
+condition.
+
+**Call shape.** Three consistent families: task-shaped calls take `(params, opts?)`; single-entity
+lookups take `(id, opts?)`; and key-scoped inbox calls take `(key, …, opts?)`. The one documented
+exception is `ensureCoAgentInbox(key, meta?, opts?)`, whose optional spawn record sits between the
+key and the options — it is the only call that writes a mailbox _and_ its metadata.
+
+| Function                                            | Purpose                                                                    |
+| --------------------------------------------------- | -------------------------------------------------------------------------- |
+| `spawnCoAgentTask(params, opts?)`                   | Spawn a child; returns immediately with its handle                         |
+| `messageCoAgentTask(params, opts?)`                 | Send a message; resolves to `'inbox'` or `'direct'`                        |
+| `sendCoAgentMessage(params, opts?)`                 | Send to a participant key; never falls back to typing                      |
+| `messageCoAgentParent(params, opts?)`               | Child side: reply to the terminal or logical parent                        |
+| `ensureCoAgentInbox(key, meta?, opts?)`             | Create a participant mailbox (+ optional spawn record)                     |
+| `receiveCoAgentMessages(key, opts?)`                | Lease a participant's pending mail (ack after committing)                  |
+| `ackCoAgentMessages(key, ids, opts?)`               | Ack committed mail (typed result); posts read receipts                     |
+| `listCoAgentChildren(parentKey, opts?)`             | List children of a logical participant (parent needs no terminal identity) |
+| `waitForCoAgent(backendId, opts?)`                  | Block until the target stops working; returns a snapshot                   |
+| `interruptCoAgent(backendId, opts?)`                | Press stop; the agent stays alive for steering                             |
+| `closeCoAgentTask(params, opts?)`                   | Kill (and optionally read output); purges only when closed                 |
+| `getCoAgentTerminal(backendId, opts?)`              | Terminal info: state, agentStatus, turn, name                              |
+| `listCoAgentTerminals(opts?)`                       | Scope `'all' \| 'co-agents' \| 'children'`                                 |
+| `registerCoAgentSelf(opts?)`                        | Create this terminal's inbox (receive mail)                                |
+| `drainCoAgentInbox(opts?)`                          | Consume and ack this terminal's mail manually                              |
+| `collectMailForInjection(opts?)`                    | Drain + format + ack control mail; the delivery decision point             |
+| `ackCoAgentMail(messageIds, opts?)`                 | Ack this terminal's committed injection (typed result)                     |
+| `quarantineCoAgentInbox(opts?)`                     | Move undrained mail to `stale/`; returns the count moved                   |
+| `purgeCoAgentInbox(key, opts?)`                     | Delete an agent's inbox state (typed result)                               |
+| `getSelfBackendId(opts?)`                           | This process's terminal address, if any                                    |
+| `resolveSelfInboxKey(opts?)`                        | This process's inbox key (cached per address)                              |
+| `resolveCoAgentStateRoot(opts?)`                    | Config-aware inbox root to forward to a child                              |
+| `getSelfSpawnRecord(opts?)`                         | `{ key, meta }` when this terminal was spawned by a parent                 |
+| `getSelfSpawnRecordWithRetry(opts?)`                | Same, retried briefly to cover the write-after-spawn race                  |
+| `inboxKeyOf(address, name?)`                        | Derive an inbox key from terminal identity                                 |
+| `getInboxStore(opts?)`                              | The `InboxStore` instance                                                  |
+| `setSessionStartedAt(ms)` / `getSessionStartedAt()` | Mark when the session began (mail ageing)                                  |
+| `pauseActiveWaits()`                                | Abort in-flight waits (what user input does)                               |
+| `shouldNudgeQuietRun(state)`                        | Quiet-run nudge decision (pure)                                            |
+| `buildHarnessCommand(params)`                       | Child argv: `env K=V … <piBinary> … -- prompt`                             |
 
 ### spawnCoAgentTask
 
@@ -90,6 +111,14 @@ interface SpawnCoAgentParams {
     backendOptions?: Record<string, unknown>;
     /** Skip loading the pi-co-agent extension into the child (bespoke comms) */
     bareHarness?: boolean;
+    /** Logical parent inbox key for non-terminal spawners; skips terminal detection */
+    parentKey?: string;
+    /** Resolved pi executable; defaults to "pi" */
+    piBinary?: string;
+    /** Environment forwarded into the child as `env KEY=value …` */
+    env?: Record<string, string>;
+    /** Skip the user's default extensions; explicit extensions still load */
+    noDefaultExtensions?: boolean;
 }
 ```
 
@@ -100,13 +129,46 @@ interface CoAgentHandle {
     backendId: string; // terminal address, e.g. "t7"
     workerId?: string; // backend worker id
     terminalName?: string; // e.g. "co-agent-reviewer"; doubles as the taskId
+    inboxKey?: string; // durable inbox key derived from terminalName
     status: 'running' | 'finished' | 'killed' | 'unknown' | 'not_found';
 }
 ```
 
-Side effects of a successful spawn: the child's inbox is created, a spawn record (`meta.json`: parent, bare, spawnedAt) is written next to it, and this terminal's own inbox is created so children can reply. All best-effort — a missing store still allows direct injection. `close_co_agent` deletes the child's whole agent directory, spawn record included.
+Side effects of a successful spawn: the child's inbox is created, a spawn record (`meta.json`:
+`parent` or `parentKey`, `bare`, `spawnedAt`) is written next to it, and the parent's inbox is
+created so children can reply. With a terminal parent these writes stay best-effort (direct
+injection still works). With `parentKey` the spawn record is the child's only reply route, so a
+failed record/inbox write returns `ok: false` **and best-effort kills the launched terminal** before
+returning (the error says whether the cleanup kill succeeded). An invalid `parentKey` fails before
+anything is launched.
+`close_co_agent` deletes the child's whole agent directory, spawn record included, once the terminal
+is provably closed.
 
-Unless `bareHarness` is set, the child is launched with this extension loaded and a short protocol preamble prepended to its prompt.
+Unless `bareHarness` is set, the child is launched with this extension loaded and a short protocol
+preamble prepended to its prompt. The preamble is also included for a `parentKey` (logical parent)
+spawn. `env` is prepended to the harness argv, so `PI_CO_AGENT_STATE_DIR` and
+`PI_CO_AGENT_BACKEND` reach the child without shell quoting. When the caller does not set
+`PI_CO_AGENT_STATE_DIR`, spawn forwards the live store root automatically, so parent and child cannot
+disagree. If you need the root yourself (manual env, diagnostics), use
+`await resolveCoAgentStateRoot()`: unlike plain `resolveStateRoot()`, it honours config `stateDir`.
+
+### closeCoAgentTask
+
+```typescript
+interface CloseCoAgentParams {
+    backendId: string;
+    readContent?: boolean;
+    /** Authoritative inbox key from the spawn handle, for terminals that are already gone */
+    inboxKey?: string;
+}
+```
+
+The kill outcome is decided before anything is purged. The purge requires a positive closed signal:
+kill succeeded, `getTerminal` reports `finished`, or `getIdentity` reports
+`finished`/`killed`/`not_found`. A live, `restarting`, `starting`, unknown-state, or transport-fault
+terminal returns the kill error and keeps `meta.json` and all mail, because the child may still
+report. When the terminal may already be missing, pass the handle's `inboxKey` so the purge still
+has an authoritative key (a pre-kill `getTerminal` cannot derive one from a vanished terminal).
 
 ### messageCoAgentTask
 
@@ -116,6 +178,8 @@ interface MessageCoAgentParams {
     prompt: string;
     type?: 'task' | 'steer' | 'report' | 'control'; // default 'steer'
     taskId?: string;
+    /** Error instead of falling back to direct terminal injection */
+    requireInbox?: boolean;
 }
 ```
 
@@ -124,21 +188,140 @@ Two delivery planes, chosen automatically:
 1. **Inbox** (durable) — target is local, has a registered inbox, and is not `bare`. The message is written as a file and the receiver wakes itself. Returns `'inbox'`. The sender's inbox key is attached as `fromKey` so acks can post a read receipt.
 2. **Direct** — target has no inbox, is `bare`, or is remote (`machine/t7`). The text is typed into the terminal with a sender envelope. Returns `'direct'`.
 
-A failed direct injection returns `ok: false`; a failed inbox write returns `ok: false`. Nothing is silently dropped.
+A failed direct injection returns `ok: false`; a failed inbox write returns `ok: false`. Nothing is silently dropped. With `requireInbox: true`, every direct-plane case returns `ok: false` (remote target, missing/unregistered inbox, bare harness, or unavailable store) — use it from an orchestrator that must never type into a pane.
 
 ### waitForCoAgent
 
 ```typescript
+type WaitKind = 'success' | 'timeout' | 'fault' | 'aborted' | 'interrupted';
+
 interface WaitSnapshot {
-    timedOut: boolean; // wait ended without the agent stopping working
+    kind: WaitKind; // branch on this, not on prose in `error`
+    timedOut: boolean; // derived: true for timeout and fault
     interruptedByUser: boolean; // aborted by user input (steering pause)
+    aborted?: boolean; // aborted by the caller-supplied AbortSignal
+    error?: string; // backend failure text, preserved on timeout/failure
     state?: string; // terminal state, e.g. "live"
     agentStatus?: string; // "working" | "idle" | "done", when reported
     turn?: number;
 }
 ```
 
-`opts.timeoutMs` overrides the configured default. In-flight waits are registered so `pauseActiveWaits()` (called by the extension on user input, and by any host that can observe user input) aborts them: the wait returns immediately with `interruptedByUser: true` instead of blocking until timeout. `timedOut` is `false` in that case.
+`opts.timeoutMs` overrides the configured default. `opts.signal` is forwarded to
+`backend.waitFor`, and the API also races the wait against the abort, so a caller cancellation (a
+workflow node timeout or run cancellation) resolves promptly even if a backend ignores the signal.
+An already-aborted signal short-circuits without leaking the backend promise's rejection. The end
+states are distinct:
+
+- success: `kind: 'success'`, `timedOut: false`, no `aborted`/`error`
+- timeout: `kind: 'timeout'`, `timedOut: true`, backend text in `error` (re-wait is safe)
+- backend fault: `kind: 'fault'`, `timedOut: true`, backend text in `error`
+  (permanent — fail the node instead of re-waiting forever)
+- caller abort: `kind: 'aborted'`, `aborted: true`, `timedOut: false`; steering pause gives
+  `kind: 'interrupted'` and `interruptedByUser: true`
+
+The backend supplies the classification structurally: `waitFor` returns
+`{ outcome: 'completed' | 'timeout' | 'fault' | 'aborted', error? }` (see
+[BACKENDS.md](BACKENDS.md)). The API never parses error prose. Herdr classifies its own budget
+expiry from elapsed time versus the requested timeout; every other failure is a `fault`.
+Malformed results and a legacy 0.1-shaped `{ ok: false }` are normalized to `fault`; a legacy
+`{ ok: true }` maps to `completed`, because under the 0.1 contract a resolved wait meant the
+program stopped working. Neither path can produce an undefined outcome.
+
+In-flight waits are also registered so `pauseActiveWaits()` (called by the extension on user input,
+and by any host that can observe user input) aborts them: the wait returns immediately with
+`interruptedByUser: true` instead of blocking until timeout.
+
+### Logical participants (non-terminal parents)
+
+A participant is a durable inbox key with no terminal. It uses the same store as a co-agent, so
+sequence numbers, leases, acks, receipts, and retention all apply.
+
+```typescript
+import {
+    ensureCoAgentInbox,
+    sendCoAgentMessage,
+    receiveCoAgentMessages,
+    ackCoAgentMessages,
+    messageCoAgentParent,
+    listCoAgentChildren,
+} from 'pi-co-agent';
+
+await ensureCoAgentInbox('pi-workflows-run-r1'); // before spawn
+
+const spawned = await spawnCoAgentTask(
+    { name: 'dev', prompt: 'task', parentKey: 'pi-workflows-run-r1' },
+    opts
+);
+
+// Child side: the spawn record carries parentKey (the child itself is still a terminal)
+await messageCoAgentParent({ prompt: 'done', type: 'report' }, childOpts);
+
+// Parent side: drain → commit → ack (the order is mandatory)
+const received = await receiveCoAgentMessages('pi-workflows-run-r1', opts);
+if (received.ok) {
+    // ...commit the report... (skip/ack `control` receipts, never parse them)
+    await ackCoAgentMessages(
+        'pi-workflows-run-r1',
+        received.value.map(message => message.id),
+        opts
+    );
+}
+
+const children = await listCoAgentChildren('pi-workflows-run-r1', opts);
+```
+
+| Function                                | Semantics                                                                                                                                                                                                                                                  |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ensureCoAgentInbox(key, meta?, opts?)` | Creates the mailbox directories (idempotent), optionally writes a spawn record. Call before spawning so an immediate report cannot race creation.                                                                                                          |
+| `sendCoAgentMessage(params, opts?)`     | Always durable. `toKey` is a mailbox, never a terminal address, so there is no direct fallback. Creates the mailbox if missing. Attaches `fromKey` for read receipts.                                                                                      |
+| `receiveCoAgentMessages(key, opts?)`    | Leases pending messages in `seq` order. A second receive sees nothing until ack or lease expiry. Works for any key.                                                                                                                                        |
+| `ackCoAgentMessages(key, ids, opts?)`   | Moves committed messages to `acked/`, idempotent, posts a `control` receipt to `fromKey` when that sender still has an inbox. Returns `CoAgentResult<void>` (no throw). Ack only after the effect is committed; a crash between commit and ack redelivers. |
+| `messageCoAgentParent(params, opts?)`   | Child-side reply. Prefers `meta.parentKey` (logical parent), then `meta.parent` (terminal parent). Retries the spawn-record lookup briefly to cover the write-after-spawn race.                                                                            |
+| `listCoAgentChildren(parentKey, opts?)` | Terminals whose spawn record `parentKey` matches. No terminal identity required on the parent side.                                                                                                                                                        |
+
+Spawn records are the routing source: `parentKey` for logical participants, `parent` for terminal
+parents. A child spawned with `parentKey` gets the protocol preamble even though its parent has no
+backend address.
+
+**`receiveCoAgentMessages` can return `control` messages.** They are read receipts posted by another
+participant's `ack` (`body: 'acked'`, `replyTo: <message id>`). Never parse a `control` message as a
+task report; ack it silently in the same batch. If you do not ack it, it redelivers every lease TTL.
+Receipts are suppressed when the sender has no inbox, so acking a report after closing a child does
+not recreate its directory.
+
+**Reply identity.** `parentKey` removes the terminal requirement for the _parent_; the child still
+needs its own backend terminal identity to resolve which inbox key is its own (and to find its spawn
+record). A backend without `getSelfTerminalId` cannot host a replying child.
+
+**Both fields.** When a spawn supplies `parentKey`, only `parentKey` is recorded (routing prefers
+it). A terminal parent that also passes `parentKey` is therefore not matched by
+`listCoAgentTerminals({ scope: 'children' })` (which matches `meta.parent`); use
+`listCoAgentChildren(parentKey)` instead.
+
+```typescript
+interface SendCoAgentMessageParams {
+    toKey: string;
+    from: string;
+    fromKey?: string; // attach so the receiver's ack can post a receipt
+    type: 'task' | 'steer' | 'report' | 'control';
+    body: string;
+    taskId?: string;
+    replyTo?: string;
+}
+
+interface MessageCoAgentParentParams {
+    prompt: string;
+    type?: 'steer' | 'report'; // default 'steer'
+    taskId?: string; // default: this agent's inbox key
+}
+
+interface SpawnRecordLookupOptions {
+    attempts?: number; // default 6
+    delayMs?: number; // default 100
+}
+// messageCoAgentParent opts also accept { spawnRecordRetry: SpawnRecordLookupOptions }
+```
 
 ## Types
 
@@ -163,6 +346,9 @@ interface ApiOpts {
     sessionStartedAt?: number; // mail-age framing
 }
 ```
+
+`messageCoAgentParent` and `getSelfSpawnRecordWithRetry` additionally accept
+`{ spawnRecordRetry?: SpawnRecordLookupOptions }` to tune the spawn-record lookup window.
 
 Passing `backend` or `inboxStore` in `ApiOpts` is how tests avoid subprocesses and the real state root.
 
@@ -207,10 +393,10 @@ interface InboxMessage {
 
 ### Semantics
 
-- **Keys.** `co-agent-<name>` → the sanitised terminal name; otherwise `inbox-<address>`. Names are globally unique, so they survive restarts and relaunches.
+- **Keys.** `co-agent-<name>` → the sanitised terminal name; otherwise `inbox-<address>`. Names are globally unique, so they survive restarts and relaunches. Participant keys are also sanitised to `[A-Za-z0-9._-]`; two raw keys that sanitise to the same string share one mailbox, so pass a filesystem-safe key (and use the sanitised value returned by `ensureCoAgentInbox`).
 - **Sequence.** Retained `claims/claim-<n>` files are the ledger: a number is never reissued while its message exists. `seq` gives ordering and duplicate detection.
 - **Lease/ack.** `drain` atomically renames messages into `leased/`. Unacked leases redeliver after `leaseTtlMs` (default 10 min, measured from the lease, not the write). `ack` moves them to `acked/`; acks are idempotent.
-- **Receipts.** `ack` posts `{ type: 'control', replyTo: <id>, body: 'acked', from: <receiver key> }` to the sender's inbox when `fromKey` is set and the acked message is not itself `control`. Control messages are never receipted, so there is no loop. They are consumed silently — not injected into the model.
+- **Receipts.** `ack` posts `{ type: 'control', replyTo: <id>, body: 'acked', from: <receiver key> }` to the sender's inbox when `fromKey` is set, the acked message is not itself `control`, and the sender still has an inbox (a receipt never resurrects a purged/closed mailbox). Control messages are never receipted, so there is no loop. They are consumed silently — not injected into the model — and a participant runner must ack them silently too, never treat them as reports.
 - **Retention.** Undrained mail older than `inboxTtlMs` (30d) moves to `stale/`; stale mail older than `staleTtlMs` (90d) is deleted; `acked/` is trimmed to `ackedMaxFiles` (200) / 24h. Sweeps are throttled to once per hour per agent (`gcSweepIntervalMs`).
 
 ```typescript
@@ -251,7 +437,8 @@ interface CoAgentBackend {
     waitFor(
         handle: CoAgentHandle,
         opts?: { timeoutMs?: number; signal?: AbortSignal }
-    ): Promise<CoAgentResult<void>>;
+    ): Promise<CoAgentWaitResult>; // { outcome: 'completed'|'timeout'|'fault'|'aborted', error? }
+    // Only waitFor is not a CoAgentResult: the outcome itself is the result.
     interrupt(handle: CoAgentHandle): Promise<CoAgentResult<void>>;
     kill(handle: CoAgentHandle): Promise<CoAgentResult<void>>;
     listTerminals(): Promise<CoAgentResult<TerminalInfo[]>>;
@@ -280,15 +467,24 @@ Backends own no metadata: identity is the terminal name/address, and spawn-time 
 
 ## Error handling
 
-| Situation                        | Behaviour                                                     |
-| -------------------------------- | ------------------------------------------------------------- |
-| Store unavailable                | `send` errors; messaging falls back to direct injection       |
-| Inbox write fails                | `ok: false`, nothing typed into the terminal                  |
-| Direct injection fails           | `ok: false` with the backend error                            |
-| Target has no inbox              | direct injection (works, no durability)                       |
-| Target is remote (`machine/t7`)  | direct injection (state root is machine-local)                |
-| Wait times out / user interrupts | `ok: true` with a snapshot (`timedOut` / `interruptedByUser`) |
-| Watcher cannot arm               | degraded: mail arrives at the next turn; retried with backoff |
+| Situation                         | Behaviour                                                                     |
+| --------------------------------- | ----------------------------------------------------------------------------- |
+| Store unavailable                 | `send` errors; messaging falls back to direct injection                       |
+| Inbox write fails                 | `ok: false`, nothing typed into the terminal                                  |
+| Direct injection fails            | `ok: false` with the backend error                                            |
+| Target has no inbox               | direct injection (works, no durability)                                       |
+| Target is remote (`machine/t7`)   | direct injection (state root is machine-local)                                |
+| `requireInbox` cannot use inbox   | `ok: false`; no direct injection, nothing typed                               |
+| Wait times out                    | `ok: true` snapshot with `kind: 'timeout'`, `timedOut: true`, backend `error` |
+| Backend wait fault                | `ok: true` snapshot with `kind: 'fault'`, `timedOut: true`, backend `error`   |
+| Ack store unavailable             | `ok: false` (`ackCoAgentMessages` returns, never throws)                      |
+| Wait aborted by caller signal     | `ok: true` snapshot with `aborted: true`                                      |
+| Wait interrupted by user input    | `ok: true` snapshot with `interruptedByUser: true`                            |
+| Close a missing/finished terminal | `ok: true` (idempotent); inbox purged                                         |
+| Failed kill, terminal still live  | `ok: false`; inbox and spawn record left intact                               |
+| Failed kill, state unverifiable   | `ok: false` (transport fault); no purge, retry the close                      |
+| `parentKey` reply path unwritable | `ok: false` from spawn; the launched terminal is killed first                 |
+| Watcher cannot arm                | degraded: mail arrives at the next turn; retried with backoff                 |
 
 ## Testing your integration
 

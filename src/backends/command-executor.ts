@@ -21,6 +21,11 @@ export interface CommandResult {
     exitCode: number;
     /** True when the process was killed via the caller's AbortSignal */
     aborted?: boolean;
+    /** True when the supervisor stopped it (its own timeout or a signal),
+     * as opposed to the command exiting on its own */
+    killed?: boolean;
+    /** Signal name when the supervisor killed it (SIGTERM, SIGKILL, ...) */
+    signal?: string;
 }
 
 const execFileAsync = promisify(execFile);
@@ -49,18 +54,23 @@ export async function system_executor(
         });
         return { stdout, stderr, exitCode: 0 };
     } catch (error: any) {
+        const killed = error?.killed === true;
+        const killSignal = typeof error?.signal === 'string' ? error.signal : undefined;
         if (signal?.aborted) {
             return {
                 stdout: error.stdout ?? '',
                 stderr: error.stderr ?? error.message ?? String(error),
                 exitCode: error.status ?? 130,
                 aborted: true,
+                ...(killSignal ? { killed: true, signal: killSignal } : {}),
             };
         }
         return {
             stdout: error.stdout ?? '',
             stderr: error.stderr ?? error.message ?? String(error),
             exitCode: error.status ?? 1,
+            ...(killed ? { killed: true } : {}),
+            ...(killSignal ? { signal: killSignal } : {}),
         };
     }
 }

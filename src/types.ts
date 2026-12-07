@@ -82,6 +82,11 @@ export interface CommandResult {
     exitCode: number;
     /** True when the process was killed via the caller's AbortSignal */
     aborted?: boolean;
+    /** True when the supervisor stopped it (its own timeout or a signal),
+     * as opposed to the command exiting on its own */
+    killed?: boolean;
+    /** Signal name when the supervisor killed it (SIGTERM, SIGKILL, ...) */
+    signal?: string;
 }
 
 /**
@@ -97,6 +102,9 @@ export interface CoAgentHandle {
      * Doubles as the task correlation id: one task per spawn, so messages
      * carrying the sender's name match back to the spawn without any label. */
     terminalName?: string | undefined;
+    /** Durable inbox key of the spawned agent, derived from the returned
+     * terminal name. Mail addressed to this key reaches the child. */
+    inboxKey?: string | undefined;
     /** Current status */
     status: 'running' | 'finished' | 'killed' | 'unknown' | 'not_found';
 }
@@ -112,6 +120,16 @@ export interface TerminalInfo {
     agentStatus?: string | undefined;
     /** Agent turn count, when reported */
     turn?: number | undefined;
+}
+
+/** Structured outcome of a backend wait (no prose classification in the API) */
+export type CoAgentWaitOutcome = 'completed' | 'timeout' | 'fault' | 'aborted';
+
+/** Backend wait result: `outcome` is the authoritative classification */
+export interface CoAgentWaitResult {
+    outcome: CoAgentWaitOutcome;
+    /** Backend failure text; absent when `outcome` is 'completed' */
+    error?: string | undefined;
 }
 
 /**
@@ -136,11 +154,13 @@ export interface CoAgentBackend {
     getIdentity(handle: CoAgentHandle): Promise<CoAgentResult<CoAgentHandle>>;
     /** Get full terminal info (labels, working state, turn) */
     getTerminal(handle: CoAgentHandle): Promise<CoAgentResult<TerminalInfo>>;
-    /** Wait until the terminal's program stops working (idle or finished) */
+    /** Wait until the terminal's program stops working (idle or finished).
+     * The backend classifies its own budget expiry (`timeout`) and transport
+     * failures (`fault`) structurally; the API never parses error prose. */
     waitFor(
         handle: CoAgentHandle,
         opts?: { timeoutMs?: number | undefined; signal?: AbortSignal | undefined }
-    ): Promise<CoAgentResult<void>>;
+    ): Promise<CoAgentWaitResult>;
     /** Interrupt a running co-agent (press its stop key); it stays alive for steering */
     interrupt(handle: CoAgentHandle): Promise<CoAgentResult<void>>;
     /** Kill the co-agent */

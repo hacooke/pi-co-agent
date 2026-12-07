@@ -227,7 +227,7 @@ describe('unusable state root', () => {
         expect(sends[0]![3]).toContain('deliver me');
     });
 
-    it('rejects instead of reporting inbox delivery when the inbox path is blocked', async () => {
+    it('reports an error instead of claiming inbox delivery when the path is blocked', async () => {
         process.env.HC_TERMINAL_ID = 't-blocked-inbox';
         const blockedStore = new InboxStore(stateDir);
         // A file where the inbox directory belongs: the inbox "exists" by path
@@ -236,17 +236,20 @@ describe('unusable state root', () => {
         await fs.writeFile(path.join(stateDir, TARGET_NAME, 'inbox'), 'blocked');
         expect(await blockedStore.hasInbox(TARGET_NAME)).toBe(true);
 
-        await expect(
-            messageCoAgentTask(
-                { backendId: TARGET_ADDRESS, prompt: 'hello' },
-                {
-                    backend: new HerdrBackend({ executor: faultyExecutor(captured) }),
-                    inboxStore: blockedStore,
-                }
-            )
-        ).rejects.toThrow(/EEXIST|ENOTDIR/);
+        const result = await messageCoAgentTask(
+            { backendId: TARGET_ADDRESS, prompt: 'hello' },
+            {
+                backend: new HerdrBackend({ executor: faultyExecutor(captured) }),
+                inboxStore: blockedStore,
+            }
+        );
 
-        // Nothing was stored and no doorbell was rung for an undelivered message.
+        // A typed failure, not a throw: callers branch on `ok`. The failure must
+        // name the write problem rather than pretending the message was stored.
+        expect(result.ok).toBe(false);
+        if (!result.ok) expect(result.error).toMatch(/EEXIST|ENOTDIR|inbox send failed/);
+
+        // Nothing was stored and nothing was typed into the terminal either.
         expect(captured.filter(call => call[1] === 'send')).toHaveLength(0);
     });
 });

@@ -17,6 +17,8 @@ export type {
     CommandResult,
     HerdrBackendOptions,
     HerdrSpawnResult,
+    CoAgentWaitOutcome,
+    CoAgentWaitResult,
 } from './types.js';
 export {
     createBackend,

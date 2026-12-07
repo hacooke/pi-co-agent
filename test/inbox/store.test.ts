@@ -153,6 +153,8 @@ describe('InboxStore', () => {
     });
 
     it("acked messages generate read receipts to the sender's fromKey", async () => {
+        // A receipt target must be a registered participant (no resurrection)
+        await store.ensureInbox('inbox-parent');
         const sent = await store.send('agent-i', {
             from: 'parent-addr',
             fromKey: 'inbox-parent',

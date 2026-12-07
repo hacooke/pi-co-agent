@@ -72,12 +72,17 @@ export function sanitizeInboxKey(key: string): string {
 
 export class InboxStore {
     constructor(
-        private readonly rootDir: string,
+        private readonly rootPath: string,
         private readonly options: InboxStoreOptions = {}
     ) {}
 
+    /** Absolute state root this store writes under (forward to children, tests) */
+    get rootDir(): string {
+        return this.rootPath;
+    }
+
     private agentDir(key: string): string {
-        return path.join(this.rootDir, sanitizeInboxKey(key));
+        return path.join(this.rootPath, sanitizeInboxKey(key));
     }
 
     /** Absolute path of an agent's inbox directory (for watchers) */
@@ -148,7 +153,7 @@ export class InboxStore {
     async listAgents(): Promise<Array<{ key: string; meta: AgentMeta }>> {
         let entries: string[];
         try {
-            entries = await fs.readdir(this.rootDir);
+            entries = await fs.readdir(this.rootPath);
         } catch {
             return [];
         }
@@ -191,19 +196,23 @@ export class InboxStore {
      * write can only strand a claim, never lose mail.
      */
     async send(to: string, partial: OutgoingInboxMessage): Promise<InboxMessage> {
-        await this.ensureInbox(to);
+        // Sanitise once, so the recorded `to` matches the directory the message
+        // is written to (a raw key that sanitises differently would otherwise
+        // disagree with its own mailbox).
+        const toKey = sanitizeInboxKey(to);
+        await this.ensureInbox(toKey);
         const message: InboxMessage = {
             id: randomUUID(),
             seq: 0,
-            to,
+            to: toKey,
             at: new Date().toISOString(),
             ...partial,
         };
-        const inboxDir = this.inboxDir(to);
-        let seq = await this.nextSeq(to);
+        const inboxDir = this.inboxDir(toKey);
+        let seq = await this.nextSeq(toKey);
         for (;;) {
             message.seq = seq;
-            const claimPath = path.join(this.claimsDir(to), `claim-${seq}`);
+            const claimPath = path.join(this.claimsDir(toKey), `claim-${seq}`);
             try {
                 await fs.writeFile(claimPath, '', { flag: 'wx' });
             } catch (error: unknown) {
@@ -306,6 +315,12 @@ export class InboxStore {
             }
         }
         for (const { fromKey, messageId } of receiptTargets) {
+            // Never resurrect a purged mailbox: a receipt is advisory, and
+            // recreating a closed agent's directory (plus a claim) leaves
+            // residue that undoes the close purge. A live participant has an
+            // inbox (ensureCoAgentInbox / spawn), so this only drops receipts
+            // for senders that are no longer participants.
+            if (!(await this.hasInbox(fromKey))) continue;
             await this.send(fromKey, {
                 from: key,
                 type: 'control',

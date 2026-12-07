@@ -81,6 +81,7 @@ describe('ack idempotency', () => {
     });
 
     it('acks the same ids twice without throwing, redelivering or duplicating receipts', async () => {
+        await store.ensureInbox('inbox-t-parent');
         const sent = await store.send(TARGET, {
             from: 't-parent',
             fromKey: 'inbox-t-parent',

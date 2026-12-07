@@ -14,12 +14,23 @@ import type {
     HerdrBackendOptions,
     HerdrSpawnResult,
     TerminalInfo,
+    CoAgentWaitResult,
 } from '../../types.js';
+import type { TerminalStatus } from './types.js';
 import { err, ok } from '../../result.js';
 import type { HcLsResult, HcTerminal } from './types.js';
 import { incrementName, kebabToSentence } from '../../utils.js';
 
 const HERDR_CORE = 'hc';
+
+/** `status` is `{ app, state }` in current herdr and a bare string in old payloads */
+function agentStatusOf(status: TerminalStatus | undefined): string | undefined {
+    if (typeof status === 'string') return status;
+    if (status && typeof status === 'object' && typeof status.state === 'string') {
+        return status.state;
+    }
+    return undefined;
+}
 
 export class HerdrBackend implements CoAgentBackend {
     readonly kind: CoAgentBackendKind = 'herdr';
@@ -358,21 +369,62 @@ export class HerdrBackend implements CoAgentBackend {
     async waitFor(
         handle: CoAgentHandle,
         opts?: { timeoutMs?: number | undefined; signal?: AbortSignal | undefined }
-    ): Promise<CoAgentResult<void>> {
+    ): Promise<CoAgentWaitResult> {
         const timeoutMs = opts?.timeoutMs ?? this.context.defaultTimeoutMs ?? 300000;
-        const result = await this.executor(
-            ['hc', 'wait', handle.backendId, '--timeout', String(Math.ceil(timeoutMs / 1000))],
-            undefined,
-            timeoutMs,
-            opts?.signal
-        );
-        if (result.aborted) {
-            return err('hc wait aborted');
+        const budgetSeconds = Math.ceil(timeoutMs / 1000);
+        // Give the supervisor a grace window past hc's own budget: `hc wait`
+        // enforces `--timeout` itself, so if the supervisor has to kill it, hc
+        // hung — a fault, not a plain timeout. Without the grace the two are
+        // indistinguishable at the boundary.
+        const supervisorGraceMs = Math.min(10_000, Math.max(1_000, timeoutMs * 0.1));
+        const startedAt = Date.now();
+        try {
+            const result = await this.executor(
+                ['hc', 'wait', handle.backendId, '--timeout', String(budgetSeconds)],
+                undefined,
+                timeoutMs + supervisorGraceMs,
+                opts?.signal
+            );
+            if (result.aborted) {
+                return { outcome: 'aborted', error: 'hc wait aborted' };
+            }
+            if (result.exitCode !== 0) {
+                const detail = (result.stderr || result.stdout || '').trim();
+                if (result.killed === true) {
+                    return {
+                        outcome: 'fault',
+                        error:
+                            `hc wait did not exit within ${budgetSeconds + Math.ceil(supervisorGraceMs / 1000)}s ` +
+                            `and was killed${result.signal ? ` (${result.signal})` : ''}` +
+                            (detail ? `: ${detail}` : ''),
+                    };
+                }
+                // Structural budget expiry: hc exits on its own after spending
+                // the requested budget. A small slack absorbs startup jitter.
+                const slackMs = Math.min(1000, Math.max(10, timeoutMs * 0.05));
+                if (Date.now() - startedAt + slackMs >= timeoutMs) {
+                    return {
+                        outcome: 'timeout',
+                        error:
+                            `hc wait timed out after ${budgetSeconds}s` +
+                            (detail ? `: ${detail}` : ''),
+                    };
+                }
+                return {
+                    outcome: 'fault',
+                    error: `hc wait failed: ${detail || `exit ${result.exitCode}`}`,
+                };
+            }
+            return { outcome: 'completed' };
+        } catch (error: any) {
+            if (opts?.signal?.aborted) {
+                return { outcome: 'aborted', error: 'hc wait aborted' };
+            }
+            return {
+                outcome: 'fault',
+                error: `hc wait failed: ${error?.message ?? String(error)}`,
+            };
         }
-        if (result.exitCode !== 0) {
-            return err(`hc wait failed or timed out: ${result.stderr || result.stdout}`);
-        }
-        return ok(undefined);
     }
 
     private toTerminalInfo(t: HcTerminal): TerminalInfo {
@@ -382,7 +434,7 @@ export class HerdrBackend implements CoAgentBackend {
             state: t.state,
             agent: t.agent,
             reason: 'reason' in t ? t.reason : undefined,
-            agentStatus: t.state === 'live' ? t.status : undefined,
+            agentStatus: t.state === 'live' ? agentStatusOf(t.status) : undefined,
             turn: t.turn,
         };
     }

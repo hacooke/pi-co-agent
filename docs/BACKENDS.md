@@ -4,6 +4,23 @@ A backend is the only part of pi-co-agent that knows how terminals work. Everyth
 
 `herdr` is the reference implementation (`src/backends/herdr/index.ts`). This document is the contract a new backend must satisfy.
 
+## Non-terminal orchestrators need no backend changes
+
+A workflow runner, service, or script can be a parent through the inbox plane alone. `parentKey`,
+`ensureCoAgentInbox`, `receiveCoAgentMessages`, `ackCoAgentMessages`, `listCoAgentChildren`, and
+`requireInbox` are API/store concerns; they add no methods, fields, or metadata to the backend
+contract. Backends keep owning terminals only.
+
+Two existing obligations make this work, and are unchanged:
+
+1. `spawn` returns `terminalName`, which becomes the child's inbox key.
+2. `waitFor` honours `opts.signal` and returns a typed `CoAgentWaitResult`
+   (`completed`/`timeout`/`fault`/`aborted`), not a hang; the API maps that outcome to
+   `WaitSnapshot.kind` and preserves `error`.
+
+No backend needs to know whether the parent is a terminal, nor whether a message came from an
+external participant.
+
 ## The interface
 
 ```typescript
@@ -20,17 +37,23 @@ interface CoAgentBackend {
     waitFor(
         handle: CoAgentHandle,
         opts?: { timeoutMs?: number | undefined; signal?: AbortSignal | undefined }
-    ): Promise<CoAgentResult<void>>;
+    ): Promise<CoAgentWaitResult>; // { outcome: 'completed'|'timeout'|'fault'|'aborted', error? }
     interrupt(handle: CoAgentHandle): Promise<CoAgentResult<void>>;
     kill(handle: CoAgentHandle): Promise<CoAgentResult<void>>;
     listTerminals(): Promise<CoAgentResult<TerminalInfo[]>>;
 }
 ```
 
-Every method returns `CoAgentResult<T>` from `pi-co-agent`:
+Every method except `waitFor` returns `CoAgentResult<T>` from `pi-co-agent`:
 
 ```typescript
 type CoAgentResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+type CoAgentWaitOutcome = 'completed' | 'timeout' | 'fault' | 'aborted';
+interface CoAgentWaitResult {
+    outcome: CoAgentWaitOutcome;
+    error?: string; // failure text; absent when completed
+}
 ```
 
 Never throw for an expected failure (missing terminal, command exit code, timeout) — return `err(message)`. Throwing is reserved for programming errors.
@@ -56,6 +79,8 @@ interface CommandResult {
     stderr: string;
     exitCode: number;
     aborted?: boolean; // the caller's signal killed it
+    killed?: boolean; // the supervisor stopped it (timeout or signal)
+    signal?: string; // signal name when the supervisor killed it
 }
 
 interface SpawnParams {
@@ -96,7 +121,10 @@ Return `undefined` rather than guessing when the environment variable or socket 
 
 ### `spawn(params, harnessCmd)`
 
-`harnessCmd` is the complete argv to run — already built from `SpawnCoAgentParams` (`pi --skill … --model … -- <prompt>`). Run it as given; do not re-parse it.
+`harnessCmd` is the complete argv to run — already built from `SpawnCoAgentParams`. It is normally
+`pi --skill … --model … -- <prompt>`, and may be prefixed with `env KEY=value …` (the child's state
+root is forwarded automatically). Element 0 is therefore not necessarily the executable. Run it as
+given; do not re-parse it.
 
 Requirements:
 
@@ -128,7 +156,10 @@ Return `TerminalInfo`. This feeds wait snapshots and `list_co_agents`, so report
 - `agentStatus` / `turn` — optional; only if your terminal manager actually surfaces them (herdr ingests them from the running agent). Do not synthesise them.
 - `name` — required for inbox key derivation, so always include it when known.
 
-Return `err` when the terminal does not exist; the API degrades to an outcome-only wait snapshot in that case.
+Return `err` when the terminal does not exist; the API degrades to an outcome-only wait snapshot in
+that case. `closeCoAgentTask` corroborates `getTerminal` with `getIdentity`: it purges only when the
+identity reports `finished`/`killed`/`not_found` (or `getTerminal` says `finished`), so a generic
+transport error containing `not found`/`no such file` is not mistaken for a vanished terminal.
 
 ### `waitFor(handle, opts)`
 
@@ -137,7 +168,9 @@ Block until the program stops working (idle or finished), then resolve.
 Two hard requirements:
 
 1. **Honour `opts.signal`.** Abort the underlying wait (kill the subprocess, cancel the poll) and resolve promptly. This is the user-steering pause: the extension aborts in-flight waits when the human types, and a backend that ignores the signal turns that into a silent no-op. With the default `executor`, pass the signal through — it already maps to `execFile` cancellation.
-2. **Treat a timeout as a resolved wait, not an error you swallow.** Return `err` when the wait did not complete (timeout or failure); `waitForCoAgent` converts that into a snapshot with `timedOut: true` for the caller, which is the decision point for re-wait / interrupt / kill.
+2. **Classify the outcome structurally.** Return `{ outcome: 'completed' | 'timeout' | 'fault' | 'aborted', error? }`; do not make the API parse error text. `timeout` means your own requested budget elapsed, `fault` is a transport/tooling failure, and `aborted` means the caller's signal cancelled the wait. `waitForCoAgent` maps this to `WaitSnapshot.kind` and derives `timedOut`/`aborted`/`interruptedByUser`; keep the failure text in `error`.
+
+    Give your supervisor a grace window past your own budget, and treat "the supervisor had to kill it" (`result.killed`) as `fault`: a wait that enforces its own timeout should exit first, so being killed means it hung. Reporting that as a retryable timeout would make the caller loop forever. herdr does both (waits `budget + grace`, then classifies `killed` as `fault`).
 
 `opts.timeoutMs` defaults to the configured `defaultTimeoutMs` (300 s) — resolve rather than block forever.
 
@@ -147,11 +180,16 @@ Send the program's stop key (`Ctrl+C` equivalent). The terminal stays alive afte
 
 ### `kill(handle)`
 
-End the program. Idempotent: killing an already-finished terminal is `ok`. The caller purges the inbox separately, so a kill must not delete the agent's state directory.
+End the program. Idempotent: killing an already-finished terminal is `ok`. The caller purges the
+inbox separately, so a kill must not delete the agent's state directory. `closeCoAgentTask` also
+tolerates a backend that returns `err` for an already-missing terminal: it re-checks
+`getTerminal`/`getIdentity` and treats `finished`/`killed`/`not_found` as an idempotent close. It
+purges only after that positive closed signal; a live, restarting, unknown-state, or unverifiable
+terminal keeps the child's inbox and spawn record.
 
 ### `listTerminals()`
 
-Return every terminal you know about. Callers filter by the `co-agent-` name prefix and by state; you do not need to mark anything. Include `name` and `state` at minimum.
+Return every terminal you know about. Callers filter by spawn record for `listCoAgentChildren` (a child name need not carry a prefix); you do not need to mark anything. Include `name`, `state`, `agentStatus` and `turn` when known. `agentStatus` must be the working state string (`working`/`idle`/`done`), not the raw status object.
 
 ## Registration and selection
 

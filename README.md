@@ -44,6 +44,8 @@ Create a new worktree `feature` and spawn a co-agent to plan our next feature.
   need them, and spawned children get their reply tools automatically.
 - **An agent-spawning API:** Need inter-agent communication in your own extension? Co-agent actions
   are wrapped into an API which re-uses `pi-co-agent`'s backend configuration.
+- **Non-terminal participants:** A workflow runner or service can own a durable inbox and act as a
+  parent without being a terminal. See [External orchestrators](#external-orchestrators-non-terminal-participants).
 
 ## What the agent sees
 
@@ -58,34 +60,115 @@ Fixed in src/queue.ts — the timer was never unref'd. Tests pass.
 
 ## Tools
 
-| Tool                      | What it does                                                    |
-| ------------------------- | --------------------------------------------------------------- |
-| `co_agent_enable`         | Unlock the rest of these tools for this session                 |
-| `spawn_co_agent`          | Launch a co-agent                                               |
-| `message_co_agent`        | Send a message to a co-agent                                    |
-| `message_co_agent_parent` | Child side: reply to the parent; `type: 'report'` ends the task |
-| `wait_co_agent`           | Block until it stops working — includes any waiting mail        |
-| `interrupt_co_agent`      | Stop it without killing; it stays alive for steering            |
-| `close_co_agent`          | Kill it, optionally read its output                             |
-| `read_co_agent`           | Debug a stuck terminal                                          |
-| `list_co_agents`          | Children / co-agents / all terminals                            |
-| `drain_inbox`             | Manually consume mail (normally injected for you)               |
-| `register_co_agent`       | Opt this session in as a message recipient                      |
+| Tool                      | What it does                                                                         |
+| ------------------------- | ------------------------------------------------------------------------------------ |
+| `co_agent_enable`         | Unlock the rest of these tools for this session                                      |
+| `spawn_co_agent`          | Launch a co-agent                                                                    |
+| `message_co_agent`        | Send a message to a co-agent                                                         |
+| `message_co_agent_parent` | Child side: reply to the parent (inbox, else direct); `type: 'report'` ends the task |
+| `wait_co_agent`           | Block until it stops working — includes any waiting mail                             |
+| `interrupt_co_agent`      | Stop it without killing; it stays alive for steering                                 |
+| `close_co_agent`          | Kill it, optionally read its output                                                  |
+| `read_co_agent`           | Debug a stuck terminal                                                               |
+| `list_co_agents`          | Children / co-agents / all terminals                                                 |
+| `drain_inbox`             | Manually consume mail (normally injected for you)                                    |
+| `register_co_agent`       | Opt this session in as a message recipient                                           |
 
 Tool parameters and the programmatic API: [docs/API.md](docs/API.md).
+
+## External orchestrators (non-terminal participants)
+
+A workflow runner, service, or script can be a full participant without a terminal. It owns a
+durable inbox key, spawns children with `parentKey`, and uses the same store semantics as an agent:
+sequence numbers, leases, acks, and read receipts.
+
+```typescript
+import {
+    initCoAgentApi,
+    ensureCoAgentInbox,
+    spawnCoAgentTask,
+    receiveCoAgentMessages,
+    ackCoAgentMessages,
+    listCoAgentChildren,
+    waitForCoAgent,
+    closeCoAgentTask,
+    resolveCoAgentStateRoot,
+} from 'pi-co-agent';
+
+initCoAgentApi();
+const orchestratorKey = 'pi-workflows-run-<runId>';
+await ensureCoAgentInbox(orchestratorKey); // before spawn: an immediate report cannot race it
+
+const spawned = await spawnCoAgentTask({
+    name: 'dev',
+    prompt: 'Do the task',
+    parentKey: orchestratorKey,
+    // The child inherits the parent's actual inbox root automatically. Only
+    // set env.PI_CO_AGENT_STATE_DIR explicitly to override it; if you need the
+    // value for diagnostics, use `await resolveCoAgentStateRoot()` (config-aware).
+    noDefaultExtensions: true,
+    extensions: ['/path/to/workflow-bridge.js'],
+});
+
+// The child reports to orchestratorKey. Drain, commit, then ack.
+const received = await receiveCoAgentMessages(orchestratorKey);
+if (received.ok) {
+    // ...process received.value (taskId = the child's inbox key)...
+    await ackCoAgentMessages(
+        orchestratorKey,
+        received.value.map(message => message.id)
+    );
+}
+
+const children = await listCoAgentChildren(orchestratorKey);
+const snapshot = await waitForCoAgent(childAddress, { signal: abortController.signal });
+await closeCoAgentTask({ backendId: childAddress }); // idempotent
+```
+
+Rules for non-terminal parents:
+
+- **`parentKey`** is written to the child's spawn record. Child replies route there through
+  `message_co_agent_parent`, so the _parent_ needs no terminal identity. The child still resolves its
+  own terminal name for its reply mailbox, and needs a backend with a self terminal id.
+- **`env`** is forwarded into the child as `env KEY=value …` (before the `pi` binary). Spawn
+  automatically forwards the live store root as `PI_CO_AGENT_STATE_DIR` and the resolved backend
+  kind as `PI_CO_AGENT_BACKEND` unless you set them, so both sides share the mailbox and backend.
+  `piBinary` overrides the default `pi` executable.
+- **`noDefaultExtensions`** suppresses the user's default extensions; explicit `extensions` still
+  load, and the pi-co-agent extension is still added unless `bareHarness` is set.
+- **`requireInbox: true`** on `messageCoAgentTask` (or use `sendCoAgentMessage`) refuses direct
+  terminal injection. A missing, bare, or remote inbox becomes an error instead of a typed message.
+- **`signal`** on `waitForCoAgent` cancels the wait promptly. The snapshot sets `kind: 'aborted'`
+  for a caller abort, distinct from `kind: 'timeout'` and `kind: 'fault'`, and keeps backend failure
+  text in `error`. Branch on `kind`: a permanent backend fault must not be retried like a timeout.
+  The distinction is structural, supplied by the backend (`waitFor` returns a typed outcome), not
+  parsed from error prose.
+- **`listCoAgentChildren(parentKey)`** lists terminals whose spawn record names that key as parent;
+  it needs no terminal identity (unlike the `children` list scope).
+- **`closeCoAgentTask` is idempotent.** A missing or already-finished terminal is a successful
+  close (`status: 'not_found'` / `'finished'`) and the inbox is purged. A failed kill on a
+  still-live/restarting/unknown terminal, or an unverifiable transport fault, returns the error and
+  leaves the inbox and spawn record intact. Pass the handle's `inboxKey` when the terminal may
+  already be missing, so the purge has an authoritative key.
+- **Ack only after committing.** `receiveCoAgentMessages` leases messages; unacked mail redelivers
+  when the lease expires, which is the at-least-once contract. Use one key per run, not per attempt.
+  `ackCoAgentMessages` returns a typed result, so a failed ack is retryable, not a crash.
+- **Ack `control` receipts silently.** The drained batch can include read receipts (`type:
+'control'`, `body: 'acked'`). Never validate them as reports; ack them in the same batch. Receipts
+  are only posted to senders that still have an inbox, so a late ack cannot resurrect a closed child.
 
 ## Configuration
 
 Config is file- and env-based rather than Pi settings, so the same values apply to processes running outside Pi. Precedence, lowest to highest: `~/.pi/co-agent.json` → `.pi/co-agent.json` → environment variables.
 
-| Option             | Default                       | Env var                       | What it does                                                                  |
-| ------------------ | ----------------------------- | ----------------------------- | ----------------------------------------------------------------------------- |
-| `backend`          | `"herdr"`                     | `PI_CO_AGENT_BACKEND`         | Backend kind; any registered backend name works                               |
-| `defaultTimeoutMs` | `300000`                      | `PI_CO_AGENT_TIMEOUT_MS`      | Default timeout for spawn, `wait_co_agent`, and backend commands              |
-| `defaultCwd`       | current working directory     | `PI_CO_AGENT_CWD`             | Working directory for spawned children when the tool call omits `directory`   |
-| `defaultEnv`       | `{}`                          | `PI_CO_AGENT_DEFAULT_ENV`     | Environment variables added to every spawned child (JSON object)              |
-| `backendOptions`   | `{}`                          | `PI_CO_AGENT_BACKEND_OPTIONS` | Backend-specific options, e.g. `{"herdr": {"space": "sp123…"}}` (JSON object) |
-| `stateDir`         | `$XDG_STATE_HOME/pi-co-agent` | `PI_CO_AGENT_STATE_DIR`       | Root of the inbox plane: message files, leases, acks, spawn records           |
+| Option             | Default                       | Env var                       | What it does                                                                                                |
+| ------------------ | ----------------------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `backend`          | `"herdr"`                     | `PI_CO_AGENT_BACKEND`         | Backend kind; any registered backend name works                                                             |
+| `defaultTimeoutMs` | `300000`                      | `PI_CO_AGENT_TIMEOUT_MS`      | Default timeout for spawn, `wait_co_agent`, and backend commands                                            |
+| `defaultCwd`       | current working directory     | `PI_CO_AGENT_CWD`             | Working directory for spawned children when the tool call omits `directory`                                 |
+| `defaultEnv`       | `{}`                          | `PI_CO_AGENT_DEFAULT_ENV`     | Env merged into the backend executor for spawns (JSON object); the child inherits it by process inheritance |
+| `backendOptions`   | `{}`                          | `PI_CO_AGENT_BACKEND_OPTIONS` | Backend-specific options, e.g. `{"herdr": {"space": "sp123…"}}` (JSON object)                               |
+| `stateDir`         | `$XDG_STATE_HOME/pi-co-agent` | `PI_CO_AGENT_STATE_DIR`       | Root of the inbox plane: message files, leases, acks, spawn records                                         |
 
 ```json
 {
@@ -174,10 +257,10 @@ registerBackendClass('tmux', TmuxBackend);
 
 Like any Pi extension, this runs inside the Pi process with your OS permissions.
 
-- **What it stores:** message bodies, sender/receiver terminal names, spawn records (parent, timestamp) under `stateDir`. Nothing is sent off-machine.
+- **What it stores:** message bodies, sender/receiver terminal names or participant keys, spawn records (parent or parentKey, timestamp) under `stateDir`. Nothing is sent off-machine.
 - **Retention:** undrained mail is quarantined after 30 days and deleted after a further 90; acknowledged mail is trimmed to 200 files per agent.
 - **What it runs:** `hc`/`herdr-app` and `pi` subprocesses for the herdr backend.
-- **Remote targets** (`machine/t7`) skip the inbox and are typed into directly, because the state root is machine-local.
+- **Remote targets** (`machine/t7`) skip the inbox and are typed into directly, because the state root is machine-local. External orchestrators should use `requireInbox`/`sendCoAgentMessage` so this fallback can never happen silently.
 
 ## Documentation
 

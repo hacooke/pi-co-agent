@@ -46,8 +46,13 @@ export const CO_AGENT_DOORBELL = '[co-agent-mail]';
  * machine-local source of spawn-time facts (who spawned me, can I drain).
  */
 export interface AgentMeta {
-    /** Backend ID of the spawning terminal, when this process has one */
+    /** Backend ID of the spawning terminal, when the spawner is a terminal */
     parent?: string | undefined;
+    /** Inbox key of the spawning participant — terminal or external (a workflow
+     * runner, service, or other non-terminal process). Reply routing prefers
+     * this over `parent`, so a child can report to a participant with no
+     * backend address. */
+    parentKey?: string | undefined;
     /** True when spawned without the co-agent extension (direct-injection only) */
     bare?: boolean | undefined;
     /** Epoch ms of the spawn */

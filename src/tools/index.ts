@@ -10,7 +10,6 @@ import {
     messageCoAgentTask,
     closeCoAgentTask,
     listCoAgentTerminals,
-    getSelfSpawnRecord,
     getSessionStartedAt,
     collectMailForInjection,
     ackCoAgentMail,
@@ -19,11 +18,13 @@ import {
     getCoAgentBackend,
     registerCoAgentSelf,
     drainCoAgentInbox,
+    messageCoAgentParent,
     type SpawnCoAgentParams,
     type MessageCoAgentParams,
     type CloseCoAgentParams,
+    type MessageCoAgentParentParams,
 } from '../api.js';
-import { type CoAgentHandle } from '../types.js';
+import { type CoAgentHandle, type TerminalInfo } from '../types.js';
 import { formatInboxMessages } from '../inbox/index.js';
 
 /** Common details shape for all co-agent tools */
@@ -31,6 +32,27 @@ interface CoAgentToolDetails {
     error?: string | undefined;
     identity?: CoAgentHandle | undefined;
     content?: string | undefined;
+}
+
+/** Coerce a status a backend may report as `{ state }` into display text. */
+function statusText(value: unknown): string | undefined {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'object' && value !== null && 'state' in value) {
+        const state = (value as { state?: unknown }).state;
+        if (typeof state === 'string') return state;
+    }
+    return undefined;
+}
+
+/** One-line terminal summary for `list_co_agents` (never `[object Object]`). */
+export function formatTerminalLine(t: TerminalInfo): string {
+    const bits = [`${t.address} ${t.name ?? '(unnamed)'}`, `state=${t.state}`];
+    const agentStatus = statusText(t.agentStatus);
+    if (agentStatus) bits.push(`agentStatus=${agentStatus}`);
+    if (t.turn !== undefined) bits.push(`turn=${t.turn}`);
+    const reason = statusText(t.reason);
+    if (reason) bits.push(`reason=${reason}`);
+    return bits.join(' ');
 }
 
 /**
@@ -237,10 +259,10 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         name: 'message_co_agent_parent',
         label: 'Message Co-Agent Parent',
         description:
-            "Send a message to the terminal that spawned this co-agent (requires a spawn record naming a parent). Use type 'report' for your final task report - that is how your parent knows the task is done.",
+            "Send a message to the parent that spawned this co-agent (terminal or external participant; requires a spawn record naming a parent). Delivered durably to the parent's inbox when possible, otherwise injected into the parent terminal. Use type 'report' for your final task report - that is how your parent knows the task is done.",
         defaultActive: false,
         parameters: Type.Object({
-            prompt: Type.String({ description: 'Message to send to the parent terminal' }),
+            prompt: Type.String({ description: 'Message to send to the parent' }),
             type: Type.Optional(
                 Type.Union([Type.Literal('steer'), Type.Literal('report')], {
                     description:
@@ -250,43 +272,20 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         }),
         execute: async (_toolCallId, params) => {
             // Parent routing comes from the spawn record (written by the parent
-            // at spawn time), so no backend-specific environment is consulted.
-            const spawned = await getSelfSpawnRecord();
-            const parentAddr = spawned?.meta.parent;
-            if (!parentAddr) {
-                return {
-                    content: [
-                        {
-                            type: 'text',
-                            text: 'Parent unknown: this terminal has no spawn record naming a parent (only spawned co-agents can reply).',
-                        },
-                    ],
-                    details: undefined,
-                    isError: true,
-                };
-            }
-            // Task correlation: this co-agent's inbox key = its terminal name
-            const selfTaskId = spawned?.key;
-            const result = await messageCoAgentTask({
-                backendId: parentAddr,
-                prompt: params.prompt,
-                type: params.type ?? 'steer',
-                ...(selfTaskId ? { taskId: selfTaskId } : {}),
-            });
+            // at spawn time): `parentKey` for external participants, `parent`
+            // for terminal parents. No backend-specific environment is consulted.
+            const result = await messageCoAgentParent(params as MessageCoAgentParentParams);
             if (!result.ok) {
                 return {
-                    content: [{ type: 'text', text: `Failed to message parent: ${result.error}` }],
+                    content: [{ type: 'text', text: result.error }],
                     details: undefined,
                     isError: true,
                 };
             }
+            const delivery =
+                result.value === 'inbox' ? 'durably via inbox' : 'directly via terminal injection';
             return {
-                content: [
-                    {
-                        type: 'text',
-                        text: `Message sent to parent ${parentAddr} (delivered ${result.value === 'inbox' ? 'durably via inbox' : 'directly via terminal injection'}).`,
-                    },
-                ],
+                content: [{ type: 'text', text: `Message sent to parent (${delivery}).` }],
                 details: undefined,
             };
         },
@@ -373,9 +372,15 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
             }
             const snap = result.value;
             const parts: string[] = [];
-            if (snap.interruptedByUser) {
+            if (snap.aborted) {
+                parts.push('Wait cancelled by its caller.');
+            } else if (snap.interruptedByUser) {
                 parts.push(
                     'Paused: your user sent a message mid-wait. Handle it, then wait again if needed.'
+                );
+            } else if (snap.kind === 'fault') {
+                parts.push(
+                    'Wait failed with a backend fault (not a timeout). Do not re-wait until the backend is reachable.'
                 );
             } else if (snap.timedOut) {
                 parts.push(
@@ -384,9 +389,11 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
             } else {
                 parts.push('Co-agent stopped working.');
             }
+            if (snap.error) parts.push(`Wait detail: ${snap.error}`);
+            const agentStatus = statusText(snap.agentStatus);
             const stateBits = [
                 snap.state ? `state=${snap.state}` : undefined,
-                snap.agentStatus ? `agentStatus=${snap.agentStatus}` : undefined,
+                agentStatus ? `agentStatus=${agentStatus}` : undefined,
                 snap.turn !== undefined ? `turn=${snap.turn}` : undefined,
             ]
                 .filter(Boolean)
@@ -448,11 +455,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                     details: undefined,
                 };
             }
-            const lines = result.value.map(
-                t =>
-                    `${t.address} ${t.name ?? '(unnamed)'} state=${t.state}` +
-                    (t.reason ? ` reason=${t.reason}` : '')
-            );
+            const lines = result.value.map(formatTerminalLine);
             return { content: [{ type: 'text', text: lines.join('\n') }], details: undefined };
         },
     });

@@ -10,7 +10,14 @@ export interface HcMachine {
 }
 
 export type TerminalState = 'live' | 'finished';
-export type TerminalStatus = 'done' | 'working' | 'idle';
+/** Agent working state reported inside `status.state` by `hc get` / `hc ls` */
+export type TerminalStatusState = 'done' | 'working' | 'idle';
+/** Newer herdr returns `status: { app, state }`; older fixtures carry a bare string */
+export interface TerminalStatusInfo {
+    app?: string | undefined;
+    state?: TerminalStatusState | undefined;
+}
+export type TerminalStatus = TerminalStatusState | TerminalStatusInfo;
 export type TerminalReason = 'killed' | 'exited' | 'stopped_by_restart';
 
 // Base fields present on all terminals

@@ -319,29 +319,31 @@ describe('api inbox delivery', () => {
         expect(collected?.mail).toContain('old task mail');
     });
 
-    it('wait returns a state snapshot on success and on timeout', async () => {
-        // Success path: wait ok, snapshot from hc get
+    it('wait returns a state snapshot on success, timeout and backend fault', async () => {
+        // Success path: wait ok, snapshot from hc get (status is { app, state })
         const okResult = await waitForCoAgent('t-addr', opts);
         expect(okResult.ok).toBe(true);
         if (okResult.ok) {
+            expect(okResult.value.kind).toBe('success');
             expect(okResult.value.timedOut).toBe(false);
             expect(okResult.value.interruptedByUser).toBe(false);
             expect(okResult.value.state).toBe('live');
         }
 
-        // Timeout path: hc wait exits non-zero → snapshot with timedOut
+        // Timeout path: herdr spends its requested budget and exits non-zero.
         const timeoutBackend = new HerdrBackend({
             executor: async args => {
                 captured.push(args);
                 if ((args[1] ?? '') === 'wait') {
-                    return { stdout: '', stderr: 'timed out', exitCode: 1 };
+                    await new Promise(resolve => setTimeout(resolve, 30));
+                    return { stdout: '', stderr: 'deadline exceeded', exitCode: 1 };
                 }
                 return {
                     stdout: JSON.stringify({
                         address: 't-addr',
                         name: 'co-agent-dev',
                         state: 'live',
-                        status: 'working',
+                        status: { app: 'pi', state: 'working' },
                         turn: 7,
                     }),
                     stderr: '',
@@ -349,12 +351,40 @@ describe('api inbox delivery', () => {
                 };
             },
         });
-        const timeoutResult = await waitForCoAgent('t-addr', { backend: timeoutBackend });
+        const timeoutResult = await waitForCoAgent('t-addr', {
+            backend: timeoutBackend,
+            timeoutMs: 20,
+        });
         expect(timeoutResult.ok).toBe(true);
         if (timeoutResult.ok) {
+            expect(timeoutResult.value.kind).toBe('timeout');
             expect(timeoutResult.value.timedOut).toBe(true);
             expect(timeoutResult.value.agentStatus).toBe('working');
             expect(timeoutResult.value.turn).toBe(7);
+            expect(timeoutResult.value.error).toContain('timed out');
+        }
+
+        // Fault path: herdr fails immediately with transport text. The typed
+        // outcome, not the word "timed out", decides the snapshot kind.
+        const faultBackend = new HerdrBackend({
+            executor: async args => {
+                captured.push(args);
+                if ((args[1] ?? '') === 'wait') {
+                    return { stdout: '', stderr: 'connection reset by peer', exitCode: 1 };
+                }
+                return {
+                    stdout: JSON.stringify({ address: 't-addr', state: 'live' }),
+                    stderr: '',
+                    exitCode: 0,
+                };
+            },
+        });
+        const faultResult = await waitForCoAgent('t-addr', { backend: faultBackend });
+        expect(faultResult.ok).toBe(true);
+        if (faultResult.ok) {
+            expect(faultResult.value.kind).toBe('fault');
+            expect(faultResult.value.timedOut).toBe(true);
+            expect(faultResult.value.error).toBe('hc wait failed: connection reset by peer');
         }
     });
 
