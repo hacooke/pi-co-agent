@@ -161,14 +161,15 @@ Rules for non-terminal parents:
 
 Config is file- and env-based rather than Pi settings, so the same values apply to processes running outside Pi. Precedence, lowest to highest: `~/.pi/co-agent.json` → `.pi/co-agent.json` → environment variables.
 
-| Option             | Default                       | Env var                       | What it does                                                                                                |
-| ------------------ | ----------------------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `backend`          | `"herdr"`                     | `PI_CO_AGENT_BACKEND`         | Backend kind; any registered backend name works                                                             |
-| `defaultTimeoutMs` | `300000`                      | `PI_CO_AGENT_TIMEOUT_MS`      | Default timeout for spawn, `wait_co_agent`, and backend commands                                            |
-| `defaultCwd`       | current working directory     | `PI_CO_AGENT_CWD`             | Working directory for spawned children when the tool call omits `directory`                                 |
-| `defaultEnv`       | `{}`                          | `PI_CO_AGENT_DEFAULT_ENV`     | Env merged into the backend executor for spawns (JSON object); the child inherits it by process inheritance |
-| `backendOptions`   | `{}`                          | `PI_CO_AGENT_BACKEND_OPTIONS` | Backend-specific options, e.g. `{"herdr": {"space": "sp123…"}}` (JSON object)                               |
-| `stateDir`         | `$XDG_STATE_HOME/pi-co-agent` | `PI_CO_AGENT_STATE_DIR`       | Root of the inbox plane: message files, leases, acks, spawn records                                         |
+| Option             | Default                                           | Env var                       | What it does                                                                                                                                                                                                                    |
+| ------------------ | ------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `backend`          | `"herdr"`                                         | `PI_CO_AGENT_BACKEND`         | Backend kind; any registered backend name works                                                                                                                                                                                 |
+| `defaultTimeoutMs` | `300000`                                          | `PI_CO_AGENT_TIMEOUT_MS`      | Default timeout for spawn, `wait_co_agent`, and backend commands                                                                                                                                                                |
+| `defaultCwd`       | current working directory                         | `PI_CO_AGENT_CWD`             | Working directory for spawned children when the tool call omits `directory`                                                                                                                                                     |
+| `defaultEnv`       | `{}`                                              | `PI_CO_AGENT_DEFAULT_ENV`     | Env merged into the backend executor for spawns (JSON object); the child inherits it by process inheritance                                                                                                                     |
+| `backendOptions`   | `{}`                                              | `PI_CO_AGENT_BACKEND_OPTIONS` | Backend-specific options, e.g. `{"herdr": {"space": "sp123…"}}` (JSON object)                                                                                                                                                   |
+| `stateDir`         | `$XDG_STATE_HOME/pi-co-agent`                     | `PI_CO_AGENT_STATE_DIR`       | Root of the inbox plane: message files, leases, acks, spawn records                                                                                                                                                             |
+| `reportToolNames`  | `["message_co_agent_parent", "message_co_agent"]` | `PI_CO_AGENT_REPORT_TOOLS`    | Tools that count as reporting activity; the first entry is the tool the quiet-run nudge names (JSON array or comma-separated). **Replaces** the default list — keep the message tools if children can still report through them |
 
 ```json
 {
@@ -177,15 +178,29 @@ Config is file- and env-based rather than Pi settings, so the same values apply 
     "defaultCwd": "/home/me/projects/api",
     "defaultEnv": { "NODE_ENV": "test" },
     "backendOptions": { "herdr": { "noNotify": true } },
-    "stateDir": "/home/me/.local/state/pi-co-agent"
+    "stateDir": "/home/me/.local/state/pi-co-agent",
+    "reportToolNames": ["message_co_agent_parent", "message_co_agent"]
 }
 ```
 
-Env values for `defaultEnv` and `backendOptions` are parsed as JSON, so quote them:
+Env values for `defaultEnv` and `backendOptions` are parsed as JSON, so quote them.
+`PI_CO_AGENT_REPORT_TOOLS` accepts either a JSON array or a comma-separated list:
 
 ```bash
 PI_CO_AGENT_DEFAULT_ENV='{"NODE_ENV":"test"}' pi
+PI_CO_AGENT_REPORT_TOOLS='workflow_status,message_co_agent_parent' pi
 ```
+
+Only configured sending/reporting tools count. Reading mail (`drain_inbox`) and unlocking the
+toolset (`co_agent_enable`) never reset the quiet-run streak. Order is preference: the nudge names
+the first entry, so a host integration that reports through another tool puts that tool first
+(`reportToolNames: ["workflow_status", "message_co_agent_parent"]`). A list with any non-string
+entry is rejected as a whole rather than half-applied.
+
+Spawn forwards the resolved config list to the child as `PI_CO_AGENT_REPORT_TOOLS` unless you set
+it yourself (`env` wins, then a `reportToolNames` argument on `spawnCoAgentTask`). The extension
+option `reportToolNames` is session-only and does not reach children, so a host that overrides it
+programmatically must pass the same list when spawning.
 
 Malformed config files and unparseable env values are ignored rather than fatal. Inbox retention windows (lease, quarantine, ack trimming) are `InboxStoreOptions` rather than config — see [docs/API.md](docs/API.md#inbox-plane).
 

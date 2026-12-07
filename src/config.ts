@@ -24,7 +24,19 @@ export interface CoAgentConfig {
     /** Inbox state root override (default: one flat root at $XDG_STATE_HOME/pi-co-agent,
      * shared by all projects — see src/inbox/paths.ts for why there is no per-project scoping) */
     stateDir?: string;
+    /** Tool names that count as reporting/communication activity for the quiet-run
+     * nudge, and that the nudge text points the child at. Order is preference:
+     * the first entry is the tool the nudge names. A configured list REPLACES the
+     * defaults, so include the message tools as well if children may still report
+     * through them. (default: `message_co_agent_parent`, then `message_co_agent`) */
+    reportToolNames?: string[];
 }
+
+/** Default tools that count as co-agent reporting activity. Order is preference:
+ * `message_co_agent_parent` first so the default nudge wording is unchanged.
+ * Configured lists REPLACE these, so a host that adds its own tool must include
+ * the message tools too if its children can still report through them. */
+export const DEFAULT_REPORT_TOOL_NAMES = ['message_co_agent_parent', 'message_co_agent'] as const;
 
 /** Default config file locations - project local first, then global */
 function configFilePaths(): string[] {
@@ -72,7 +84,47 @@ function envConfig(): Partial<CoAgentConfig> {
         } catch {}
     }
     if (process.env.PI_CO_AGENT_STATE_DIR) config.stateDir = process.env.PI_CO_AGENT_STATE_DIR;
+    if (process.env.PI_CO_AGENT_REPORT_TOOLS) {
+        const parsed = parseReportToolNames(process.env.PI_CO_AGENT_REPORT_TOOLS);
+        if (parsed) config.reportToolNames = parsed;
+    }
     return config;
+}
+
+/**
+ * Parse a tool-name list from a JSON array or a comma-separated string.
+ * Malformed values are ignored (undefined), like other config env values:
+ * a half-parsed tool list would silently change nudge behaviour.
+ */
+function parseReportToolNames(raw: string): string[] | undefined {
+    const value = raw.trim();
+    if (!value) return undefined;
+    if (value.startsWith('[')) {
+        try {
+            return normalizeReportToolNames(JSON.parse(value));
+        } catch {
+            return undefined;
+        }
+    }
+    return normalizeReportToolNames(value.split(','));
+}
+
+/**
+ * Normalise a candidate tool-name list. One rule for every source (env, config
+ * file, extension option): every entry must be a string, otherwise the whole
+ * value is rejected — a half-understood list would silently change nudge
+ * behaviour. Blank entries are dropped (trailing commas / padding), and an
+ * empty result is rejected so "empty" always means "not configured".
+ */
+export function normalizeReportToolNames(value: unknown): string[] | undefined {
+    if (!Array.isArray(value)) return undefined;
+    const names: string[] = [];
+    for (const entry of value) {
+        if (typeof entry !== 'string') return undefined;
+        const name = entry.trim();
+        if (name.length > 0) names.push(name);
+    }
+    return names.length > 0 ? names : undefined;
 }
 
 /** Load config from files and environment. Later sources override earlier ones. */
@@ -86,6 +138,7 @@ export function loadCoAgentConfig(): CoAgentConfig {
         if (layer.defaultEnv !== undefined) merged.defaultEnv = layer.defaultEnv;
         if (layer.backendOptions !== undefined) merged.backendOptions = layer.backendOptions;
         if (layer.stateDir !== undefined) merged.stateDir = layer.stateDir;
+        if (layer.reportToolNames !== undefined) merged.reportToolNames = layer.reportToolNames;
     }
     return merged;
 }
@@ -99,6 +152,8 @@ export interface ResolvedCoAgentConfig {
     backendOptions: Record<string, unknown>;
     /** Inbox state root override, undefined = XDG default */
     stateDir?: string | undefined;
+    /** Tool names that count as reporting activity (defaults applied) */
+    reportToolNames: string[];
 }
 
 export function resolveCoAgentConfig(
@@ -111,5 +166,8 @@ export function resolveCoAgentConfig(
         defaultEnv: config.defaultEnv ?? {},
         backendOptions: config.backendOptions ?? {},
         stateDir: config.stateDir,
+        reportToolNames: normalizeReportToolNames(config.reportToolNames) ?? [
+            ...DEFAULT_REPORT_TOOL_NAMES,
+        ],
     };
 }

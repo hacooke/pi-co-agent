@@ -33,24 +33,17 @@ import {
     resolveSelfInboxKey,
     getInboxStore,
     shouldNudgeQuietRun,
+    buildCoAgentNudge,
+    selectNudgeReportTool,
+    getResolvedCoAgentConfig,
+    normalizeReportToolNames,
+    DEFAULT_REPORT_TOOL_NAMES,
     CO_AGENT_DOORBELL,
-    CO_AGENT_NUDGE,
     type SpawnRecordLookupOptions,
 } from '../index.js';
 
 /** Custom message type used for injected inbox mail */
 const MAIL_CUSTOM_TYPE = 'co-agent-mail';
-
-/** Tools whose use counts as co-agent communication activity */
-/**
- * Tools that count as co-agent engagement for the quiet-run nudge. Only
- * *sending* a message counts: a run that merely checked mail (drain_inbox) or
- * unlocked the toolset (co_agent_enable) and then finished without reporting
- * is exactly the case the nudge exists for.
- */
-const CO_AGENT_COMMS_TOOL_NAMES = new Set(['message_co_agent', 'message_co_agent_parent']);
-// Deferred: make the report tool / comms set configurable so pi-workflows
-// `workflow_status` children are not nudged after they already reported.
 
 /** Bounded session-start retry for the child's spawn record */
 interface SpawnRecordRetrySettings {
@@ -70,9 +63,37 @@ type ChildPathState = 'unknown' | 'active' | 'inactive';
 export interface CoAgentExtensionOptions {
     /** Override the bounded session-start spawn-record retry */
     spawnRecordRetry?: SpawnRecordLookupOptions | undefined;
+    /** Tool names that count as reporting activity and that the quiet-run nudge
+     * names; the first entry is the tool the nudge points at. Only *sending*
+     * counts — `drain_inbox` and `co_agent_enable` never reset the streak.
+     *
+     * REPLACES the default list: include `message_co_agent_parent` /
+     * `message_co_agent` too if this agent can still report through them,
+     * otherwise a legitimate message report no longer suppresses the nudge.
+     *
+     * Session-only: it overrides the resolved config for THIS session and is not
+     * written to spawned children. Children resolve `PI_CO_AGENT_REPORT_TOOLS`
+     * from the config/env path (spawn forwards the resolved config list), so a
+     * host whose parent-side vocabulary is not in config must pass
+     * `reportToolNames` on the spawn call (or set the env var) as well. */
+    reportToolNames?: string[] | undefined;
 }
 
 export default function (pi: ExtensionAPI, options: CoAgentExtensionOptions = {}) {
+    /** Normalised option override, undefined = fall through to resolved config */
+    const optionReportToolNames = normalizeReportToolNames(options.reportToolNames);
+    /** Session vocabulary: option override > resolved config > default */
+    let commsToolNames = new Set<string>(optionReportToolNames ?? DEFAULT_REPORT_TOOL_NAMES);
+    /** Report tool the nudge text should name */
+    let nudgeReportTool = selectNudgeReportTool([...commsToolNames]);
+
+    /** Re-resolve the report tool list once the co-agent API is initialised */
+    function resolveReportToolNames(): void {
+        const resolved = optionReportToolNames ?? getResolvedCoAgentConfig().reportToolNames;
+        commsToolNames = new Set(resolved);
+        nudgeReportTool = selectNudgeReportTool(resolved);
+    }
+
     // Session-scoped nudge bookkeeping
     let coAgentToolUsedSinceLastSettle = false;
     let quietRunNudgesSent = 0;
@@ -209,6 +230,7 @@ export default function (pi: ExtensionAPI, options: CoAgentExtensionOptions = {}
     pi.on('session_start', async (event, ctx) => {
         sessionContext = ctx;
         initCoAgentApi();
+        resolveReportToolNames();
         registerCoAgentTools(pi);
         sessionStartedAt = Date.now();
         setSessionStartedAt(sessionStartedAt);
@@ -246,9 +268,10 @@ export default function (pi: ExtensionAPI, options: CoAgentExtensionOptions = {}
         await armInboxWatch();
     });
 
-    // Sending a co-agent message resets the quiet-run streak
+    // Sending a co-agent message (or the configured report tool) resets the
+    // quiet-run streak
     pi.on('tool_call', async event => {
-        if (CO_AGENT_COMMS_TOOL_NAMES.has(event.toolName)) {
+        if (commsToolNames.has(event.toolName)) {
             coAgentToolUsedSinceLastSettle = true;
             quietRunNudgesSent = 0;
         }
@@ -372,7 +395,7 @@ export default function (pi: ExtensionAPI, options: CoAgentExtensionOptions = {}
             entries.push({
                 type: 'custom_message',
                 customType: 'co-agent-nudge',
-                content: CO_AGENT_NUDGE,
+                content: buildCoAgentNudge(nudgeReportTool),
                 display: true,
             });
             quietRunNudgesSent++;

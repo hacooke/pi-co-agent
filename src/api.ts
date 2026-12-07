@@ -10,7 +10,12 @@
  */
 
 import { createBackend, createDefaultBackendContext } from './backends/index.js';
-import { resolveCoAgentConfig, type ResolvedCoAgentConfig } from './config.js';
+import {
+    resolveCoAgentConfig,
+    normalizeReportToolNames,
+    DEFAULT_REPORT_TOOL_NAMES,
+    type ResolvedCoAgentConfig,
+} from './config.js';
 import type { CoAgentConfig } from './config.js';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -75,6 +80,12 @@ export interface SpawnCoAgentParams {
     /** Environment forwarded into the child (state root, backend kind, ...),
      * prepended to the harness command as `env KEY=value ...`. */
     env?: Record<string, string> | undefined;
+    /** Host-specific reporting tools for the child, forwarded as
+     * `PI_CO_AGENT_REPORT_TOOLS`. Use this instead of writing that key into
+     * `env` when the parent session's own list came from
+     * `CoAgentExtensionOptions.reportToolNames` (session-only). Precedence in
+     * the child env: `env.PI_CO_AGENT_REPORT_TOOLS` → this → resolved config. */
+    reportToolNames?: string[] | undefined;
     /** Do not load the user's default extensions. Explicit `extensions` still
      * load, and the pi-co-agent extension is still added unless `bareHarness`. */
     noDefaultExtensions?: boolean | undefined;
@@ -454,11 +465,34 @@ export async function purgeCoAgentInbox(key: string, opts?: ApiOpts): Promise<Co
  */
 export const MAX_QUIET_RUN_NUDGES = 2;
 
-export const CO_AGENT_NUDGE =
-    'Reminder: text you print does NOT reach your parent - only message_co_agent_parent does. ' +
-    "If the task is fully complete, send your final report via message_co_agent_parent with type 'report'. " +
-    "If you need information or approval, ask via message_co_agent_parent with type 'steer' and wait for the reply. " +
-    "If you are deliberately idle (e.g. waiting on something outside this task), say so via message_co_agent_parent with type 'steer' so your parent knows.";
+/** Default report tool named by the nudge when none is configured: the first
+ * configured default, so the two can never drift apart. */
+export const DEFAULT_NUDGE_REPORT_TOOL: string = DEFAULT_REPORT_TOOL_NAMES[0];
+
+/**
+ * Choose the report tool the nudge text should name: the first configured tool.
+ * Selection is purely order-based — the caller's list order is its preference,
+ * so no downstream tool name is baked into this generic library. Undefined for
+ * an empty list (the nudge falls back to the default wording).
+ */
+export function selectNudgeReportTool(reportToolNames?: readonly string[]): string | undefined {
+    return reportToolNames?.[0];
+}
+
+/**
+ * Build the quiet-run nudge text for a report tool. The default argument
+ * reproduces the historical message_co_agent_parent wording exactly.
+ */
+export function buildCoAgentNudge(reportToolName: string = DEFAULT_NUDGE_REPORT_TOOL): string {
+    return (
+        `Reminder: text you print does NOT reach your parent - only ${reportToolName} does. ` +
+        `If the task is fully complete, send your final report via ${reportToolName} with type 'report'. ` +
+        `If you need information or approval, ask via ${reportToolName} with type 'steer' and wait for the reply. ` +
+        `If you are deliberately idle (e.g. waiting on something outside this task), say so via ${reportToolName} with type 'steer' so your parent knows.`
+    );
+}
+
+export const CO_AGENT_NUDGE = buildCoAgentNudge();
 
 /** Inputs for the quiet-run nudge decision */
 export interface NudgeState {
@@ -619,12 +653,16 @@ function mergeBackendOptions(
 }
 
 /**
- * Forward the actual inbox root and backend kind to the child unless the
- * caller already chose them. The critical hand-off: the child must resolve the
- * same store root and backend as the parent, or reports land in a mailbox
- * nobody drains (and cross-cwd configs can disagree). Uses the live store's
- * root (config `stateDir`/env/XDG already applied) rather than asking the
- * caller to recompute it.
+ * Forward the actual inbox root, backend kind, and report-tool list to the
+ * child unless the caller already chose them. The critical hand-off: the child
+ * must resolve the same store root, backend, and reporting vocabulary as the
+ * parent, or reports land in a mailbox nobody drains (and cross-cwd configs
+ * can disagree). Uses the live store's root (config `stateDir`/env/XDG already
+ * applied) rather than asking the caller to recompute it.
+ *
+ * Report tools come from `params.reportToolNames` when the caller passes them
+ * (hosts whose parent-side vocabulary is not in config, e.g. an extension
+ * option), otherwise from the resolved config/env, so parent and child agree.
  */
 async function resolveSpawnEnv(
     params: SpawnCoAgentParams,
@@ -641,6 +679,16 @@ async function resolveSpawnEnv(
         }
     }
     if (!env.PI_CO_AGENT_BACKEND) env.PI_CO_AGENT_BACKEND = backendKind;
+    // The child must judge "did I report?" with the same tool list as the
+    // parent: the caller's explicit list first, else the resolved config/env.
+    if (!env.PI_CO_AGENT_REPORT_TOOLS) {
+        const reportToolNames =
+            normalizeReportToolNames(params.reportToolNames) ??
+            getResolvedCoAgentConfig().reportToolNames;
+        if (reportToolNames.length > 0) {
+            env.PI_CO_AGENT_REPORT_TOOLS = JSON.stringify(reportToolNames);
+        }
+    }
     return Object.keys(env).length > 0 ? env : undefined;
 }
 

@@ -40,10 +40,11 @@ interface CoAgentConfig {
     defaultEnv?: Record<string, string>;
     backendOptions?: Record<string, unknown>;
     stateDir?: string; // inbox root
+    reportToolNames?: string[]; // replaces the default reporting tools (first = nudge tool)
 }
 ```
 
-Resolution order: explicit argument → env → project `.pi/co-agent.json` → user `~/.pi/co-agent.json` → defaults. Environment keys: `PI_CO_AGENT_BACKEND`, `PI_CO_AGENT_TIMEOUT_MS`, `PI_CO_AGENT_CWD`, `PI_CO_AGENT_DEFAULT_ENV`, `PI_CO_AGENT_BACKEND_OPTIONS`, `PI_CO_AGENT_STATE_DIR`.
+Resolution order: explicit argument → env → project `.pi/co-agent.json` → user `~/.pi/co-agent.json` → defaults. Environment keys: `PI_CO_AGENT_BACKEND`, `PI_CO_AGENT_TIMEOUT_MS`, `PI_CO_AGENT_CWD`, `PI_CO_AGENT_DEFAULT_ENV`, `PI_CO_AGENT_BACKEND_OPTIONS`, `PI_CO_AGENT_STATE_DIR`, `PI_CO_AGENT_REPORT_TOOLS`.
 
 ## Core functions
 
@@ -93,6 +94,11 @@ key and the options — it is the only call that writes a mailbox _and_ its meta
 | `setSessionStartedAt(ms)` / `getSessionStartedAt()` | Mark when the session began (mail ageing)                                  |
 | `pauseActiveWaits()`                                | Abort in-flight waits (what user input does)                               |
 | `shouldNudgeQuietRun(state)`                        | Quiet-run nudge decision (pure)                                            |
+| `buildCoAgentNudge(reportToolName?)`                | Nudge text naming that report tool (default `message_co_agent_parent`)     |
+| `selectNudgeReportTool(reportToolNames?)`           | Report tool the nudge names: the first configured tool                     |
+| `DEFAULT_NUDGE_REPORT_TOOL`                         | `'message_co_agent_parent'` — default nudge tool                           |
+| `normalizeReportToolNames(value)`                   | Trim/normalise a tool list; non-strings reject the whole value             |
+| `DEFAULT_REPORT_TOOL_NAMES`                         | `['message_co_agent_parent', 'message_co_agent']` (order = preference)     |
 | `buildHarnessCommand(params)`                       | Child argv: `env K=V … <piBinary> … -- prompt`                             |
 
 ### spawnCoAgentTask
@@ -117,6 +123,9 @@ interface SpawnCoAgentParams {
     piBinary?: string;
     /** Environment forwarded into the child as `env KEY=value …` */
     env?: Record<string, string>;
+    /** Host-specific reporting tools for the child, forwarded as
+     * `PI_CO_AGENT_REPORT_TOOLS` unless `env` already sets it */
+    reportToolNames?: string[];
     /** Skip the user's default extensions; explicit extensions still load */
     noDefaultExtensions?: boolean;
 }
@@ -420,6 +429,28 @@ Store methods: `hasInbox`, `ensureInbox`, `send`, `drain`, `ack`, `pendingCount`
 - drains at `agent_before_settle` and nudges quiet co-agents
 - aborts waits on user input (`pauseActiveWaits`)
 - marks mail older than the session start when injecting
+
+### Quiet-run nudge
+
+A spawned co-agent that settles without reporting gets a bounded reminder (at most `MAX_QUIET_RUN_NUDGES` = 2 consecutive quiet runs). The tool list is configurable, so a host integration that reports through another tool is not nudged toward `message_co_agent_parent`:
+
+```typescript
+default(pi, {
+    reportToolNames: ['workflow_status', 'message_co_agent_parent'],
+});
+```
+
+Resolution is order-based: the nudge names the **first** configured tool, so no downstream tool name is known to this library. `CoAgentExtensionOptions.reportToolNames` overrides the resolved config for that session; the config path is `reportToolNames` in `co-agent.json` or `PI_CO_AGENT_REPORT_TOOLS` (JSON array or comma-separated), defaulting to `['message_co_agent_parent', 'message_co_agent']` — which reproduces the historical wording byte-for-byte. Only configured sending/reporting tools count as activity; `drain_inbox` and `co_agent_enable` never do. `buildCoAgentNudge(toolName)` is exported for hosts that emit their own reminder text.
+
+**The list replaces the defaults; it does not extend them.** A host that sets `reportToolNames: ['workflow_status']` gets a child for which `message_co_agent_parent` is no longer reporting activity: a child that reports to its parent the ordinary way is still nudged, and the nudge names a tool it may not even have. Include the standard tools when they remain valid:
+
+```typescript
+reportToolNames: ['workflow_status', 'message_co_agent_parent', 'message_co_agent'];
+```
+
+This also reaches ordinary co-agents: the resolved list is forwarded to every child as `PI_CO_AGENT_REPORT_TOOLS`, and the variable is inherited by anything spawned from that process. Set it only when the whole subtree really has a different reporting vocabulary.
+
+`reportToolNames` on the extension is **session-only**: it is not written to spawned children. Spawn forwards the _resolved config_ list to the child as `PI_CO_AGENT_REPORT_TOOLS`, so a host whose parent-side vocabulary is not in config must also pass it explicitly — either `spawnCoAgentTask({ reportToolNames: [...] })` (caller wins, forwarded verbatim) or `env: { PI_CO_AGENT_REPORT_TOOLS: '…' }` (raw env wins over everything). Otherwise parent and child disagree: the child would be nudged toward `message_co_agent_parent` and its own report calls would not clear the streak.
 
 ## Backends
 

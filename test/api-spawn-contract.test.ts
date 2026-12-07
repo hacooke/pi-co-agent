@@ -289,6 +289,7 @@ describe('spawn contract', () => {
                 env: {
                     PI_CO_AGENT_STATE_DIR: '/tmp/caller-chosen-root',
                     PI_CO_AGENT_BACKEND: 'my-backend',
+                    PI_CO_AGENT_REPORT_TOOLS: 'caller_report_tool',
                 },
             },
             opts
@@ -301,6 +302,58 @@ describe('spawn contract', () => {
         expect(harness[2]).toBe('PI_CO_AGENT_BACKEND=my-backend');
         expect(harness.filter(a => a.startsWith('PI_CO_AGENT_STATE_DIR='))).toHaveLength(1);
         expect(harness.filter(a => a.startsWith('PI_CO_AGENT_BACKEND='))).toHaveLength(1);
+        expect(harness.filter(a => a.startsWith('PI_CO_AGENT_REPORT_TOOLS='))).toEqual([
+            'PI_CO_AGENT_REPORT_TOOLS=caller_report_tool',
+        ]);
+    });
+
+    it('forwards the resolved report tool names to the child', async () => {
+        initCoAgentApi({
+            backend: 'herdr',
+            reportToolNames: ['workflow_status', 'message_co_agent_parent'],
+        });
+
+        await spawnCoAgentTask({ name: 'dev', prompt: 'Do the task', directory: '/tmp' }, opts);
+
+        const runCmd = captured.find(c => c[1] === 'run')!;
+        const harness = runCmd.slice(runCmd.indexOf('--') + 1);
+        expect(harness).toContain(
+            'PI_CO_AGENT_REPORT_TOOLS=["workflow_status","message_co_agent_parent"]'
+        );
+    });
+
+    it('forwards the default report tool names when config sets none', async () => {
+        await spawnCoAgentTask({ name: 'dev', prompt: 'Do the task', directory: '/tmp' }, opts);
+
+        const runCmd = captured.find(c => c[1] === 'run')!;
+        const harness = runCmd.slice(runCmd.indexOf('--') + 1);
+        expect(harness).toContain(
+            'PI_CO_AGENT_REPORT_TOOLS=["message_co_agent_parent","message_co_agent"]'
+        );
+    });
+
+    it('params.reportToolNames wins over the resolved config list', async () => {
+        initCoAgentApi({
+            backend: 'herdr',
+            reportToolNames: ['config_tool', 'message_co_agent_parent'],
+        });
+
+        await spawnCoAgentTask(
+            {
+                name: 'dev',
+                prompt: 'Do the task',
+                directory: '/tmp',
+                reportToolNames: ['workflow_status', 'message_co_agent_parent'],
+            },
+            opts
+        );
+
+        const runCmd = captured.find(c => c[1] === 'run')!;
+        const harness = runCmd.slice(runCmd.indexOf('--') + 1);
+        const forwarded = harness.filter(a => a.startsWith('PI_CO_AGENT_REPORT_TOOLS='));
+        expect(forwarded).toEqual([
+            'PI_CO_AGENT_REPORT_TOOLS=["workflow_status","message_co_agent_parent"]',
+        ]);
     });
 
     it('rejects an invalid parentKey before spawning anything', async () => {

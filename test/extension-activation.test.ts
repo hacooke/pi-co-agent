@@ -149,6 +149,7 @@ describe('extension child activation', () => {
     /** Load a fresh extension + backend registry (module state is per process). */
     async function loadExtension(options?: {
         spawnRecordRetry?: { attempts?: number; delayMs?: number };
+        reportToolNames?: string[];
     }): Promise<ReturnType<typeof makePi>> {
         vi.resetModules();
         const backends = await import('pi-co-agent/backends/index.js');
@@ -216,5 +217,136 @@ describe('extension child activation', () => {
         await pi.emit('agent_settled', {});
         expect(getMeta).not.toHaveBeenCalled();
         await pi.emit('session_shutdown', { reason: 'quit' });
+    });
+
+    describe('configurable report tools', () => {
+        /** Spawned child with a known parent, ready to settle */
+        async function activeChild(options?: {
+            reportToolNames?: string[];
+        }): Promise<ReturnType<typeof makePi>> {
+            await store.setMeta(CHILD_KEY, { parentKey: 'runner-r1' });
+            const pi = await loadExtension({
+                spawnRecordRetry: { attempts: 1, delayMs: 0 },
+                ...options,
+            });
+            await pi.emit('session_start', { reason: 'startup' });
+            return pi;
+        }
+
+        function nudgeText(settle: unknown): string {
+            return JSON.stringify(settle);
+        }
+
+        it('defaults to the message tool set: quiet settles nudge and reset behavior is unchanged', async () => {
+            const pi = await activeChild();
+
+            expect(nudgeText(await pi.emit('agent_before_settle', {}))).toContain(
+                'only message_co_agent_parent does'
+            );
+            // A default comms tool counts as reporting: the settle that follows
+            // is quiet *with* tool use, so no nudge; the streak itself resets.
+            await pi.emit('tool_call', { toolName: 'message_co_agent_parent' });
+            expect(await pi.emit('agent_before_settle', {})).toBeUndefined();
+            // Reset is real: the following quiet runs are nudged again...
+            expect(nudgeText(await pi.emit('agent_before_settle', {}))).toContain('co-agent-nudge');
+            expect(nudgeText(await pi.emit('agent_before_settle', {}))).toContain('co-agent-nudge');
+            // ...and still bounded at 2 consecutive nudges.
+            expect(await pi.emit('agent_before_settle', {})).toBeUndefined();
+            await pi.emit('session_shutdown', { reason: 'quit' });
+        });
+
+        it('workflow_status use resets the quiet streak and suppresses the nudge', async () => {
+            const pi = await activeChild({ reportToolNames: ['workflow_status'] });
+
+            await pi.emit('tool_call', { toolName: 'workflow_status' });
+            expect(await pi.emit('agent_before_settle', {})).toBeUndefined();
+            // The reset is real: the next quiet run is nudged again.
+            expect(nudgeText(await pi.emit('agent_before_settle', {}))).toContain('co-agent-nudge');
+            await pi.emit('session_shutdown', { reason: 'quit' });
+        });
+
+        it('nudge text names the first configured tool (order-based, no built-in preference)', async () => {
+            const first = await activeChild({
+                reportToolNames: ['workflow_status', 'message_co_agent_parent'],
+            });
+            const firstText = nudgeText(await first.emit('agent_before_settle', {}));
+            expect(firstText).toContain('only workflow_status does');
+            expect(firstText).not.toContain('only message_co_agent_parent does');
+            await first.emit('session_shutdown', { reason: 'quit' });
+
+            // Listed second, workflow_status does not win: selection is the
+            // caller's order, so this generic package knows no host tool name.
+            const second = await activeChild({
+                reportToolNames: ['message_co_agent', 'workflow_status'],
+            });
+            const secondText = nudgeText(await second.emit('agent_before_settle', {}));
+            expect(secondText).toContain('only message_co_agent does');
+            expect(secondText).not.toContain('workflow_status');
+            await second.emit('session_shutdown', { reason: 'quit' });
+        });
+
+        it('options.reportToolNames overrides the resolved config list', async () => {
+            await store.setMeta(CHILD_KEY, { parentKey: 'runner-r1' });
+            process.env.PI_CO_AGENT_REPORT_TOOLS = 'config_only_tool';
+            const pi = await loadExtension({
+                spawnRecordRetry: { attempts: 1, delayMs: 0 },
+                reportToolNames: ['workflow_status'],
+            });
+            await pi.emit('session_start', { reason: 'startup' });
+
+            const text = nudgeText(await pi.emit('agent_before_settle', {}));
+            expect(text).toContain('only workflow_status does');
+            expect(text).not.toContain('config_only_tool');
+            await pi.emit('session_shutdown', { reason: 'quit' });
+        });
+
+        it('drain_inbox and co_agent_enable do not count as reporting activity', async () => {
+            const pi = await activeChild({ reportToolNames: ['workflow_status'] });
+
+            await pi.emit('tool_call', { toolName: 'drain_inbox' });
+            await pi.emit('tool_call', { toolName: 'co_agent_enable' });
+            expect(nudgeText(await pi.emit('agent_before_settle', {}))).toContain('co-agent-nudge');
+
+            // Positive control in the same session: a configured report tool does
+            // reset, so the handler is not simply ignoring every tool call.
+            await pi.emit('tool_call', { toolName: 'workflow_status' });
+            expect(await pi.emit('agent_before_settle', {})).toBeUndefined();
+            await pi.emit('session_shutdown', { reason: 'quit' });
+        });
+
+        it('an empty options list falls through to the config/env list', async () => {
+            await store.setMeta(CHILD_KEY, { parentKey: 'runner-r1' });
+            process.env.PI_CO_AGENT_REPORT_TOOLS = 'workflow_status';
+            const pi = await loadExtension({
+                spawnRecordRetry: { attempts: 1, delayMs: 0 },
+                reportToolNames: [],
+            });
+            await pi.emit('session_start', { reason: 'startup' });
+
+            expect(nudgeText(await pi.emit('agent_before_settle', {}))).toContain(
+                'only workflow_status does'
+            );
+            await pi.emit('tool_call', { toolName: 'workflow_status' });
+            expect(await pi.emit('agent_before_settle', {})).toBeUndefined();
+            await pi.emit('session_shutdown', { reason: 'quit' });
+        });
+
+        it('resolves report tools from config env when no option override is given', async () => {
+            await store.setMeta(CHILD_KEY, { parentKey: 'runner-r1' });
+            process.env.PI_CO_AGENT_REPORT_TOOLS = 'workflow_status,story_status';
+            const pi = await loadExtension({
+                spawnRecordRetry: { attempts: 1, delayMs: 0 },
+            });
+            await pi.emit('session_start', { reason: 'startup' });
+            expect(nudgeText(await pi.emit('agent_before_settle', {}))).toContain(
+                'only workflow_status does'
+            );
+            // Config-driven tools drive the reset path too, not just the wording.
+            await pi.emit('tool_call', { toolName: 'story_status' });
+            expect(await pi.emit('agent_before_settle', {})).toBeUndefined();
+            // ...and the reset is real: the next quiet run is nudged again.
+            expect(nudgeText(await pi.emit('agent_before_settle', {}))).toContain('co-agent-nudge');
+            await pi.emit('session_shutdown', { reason: 'quit' });
+        });
     });
 });
