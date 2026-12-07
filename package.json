@@ -2,10 +2,31 @@
     "name": "@hacooke/pi-co-agent",
     "version": "0.1.0",
     "description": "Co-agent spawning and communication with pluggable backends (herdr; rex, tmux planned)",
+    "keywords": [
+        "agent-orchestration",
+        "co-agents",
+        "extension",
+        "herdr",
+        "pi",
+        "pi-coding-agent",
+        "pi-package",
+        "subagents"
+    ],
+    "homepage": "https://github.com/hacooke/pi-co-agent#readme",
+    "bugs": {
+        "url": "https://github.com/hacooke/pi-co-agent/issues"
+    },
+    "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/hacooke/pi-co-agent.git"
+    },
     "files": [
         "dist",
         "src",
+        "docs",
         "README.md",
+        "CHANGELOG.md",
         "LICENSE"
     ],
     "type": "module",
@@ -19,6 +40,9 @@
             "default": "./dist/tools/index.js"
         }
     },
+    "publishConfig": {
+        "access": "public"
+    },
     "scripts": {
         "build": "tsc -p tsconfig.build.json",
         "check": "npm run format:check && npm run lint && npm run typecheck && npm run build && npm run test:coverage",
@@ -28,21 +52,22 @@
         "test": "vitest run",
         "test:coverage": "vitest run --coverage",
         "typecheck": "tsc -p tsconfig.json --noEmit",
-        "soak": "node scripts/soak.mjs"
+        "soak": "node scripts/soak.mjs",
+        "prepublishOnly": "npm run check"
     },
-    "dependencies": {
-        "typebox": "^1.3.6"
-    },
+    "dependencies": {},
     "devDependencies": {
         "@earendil-works/pi-coding-agent": ">=0.99.0",
         "@types/node": "^26.1.1",
         "@vitest/coverage-istanbul": "^4.1.10",
         "oxfmt": "^0.59.0",
         "oxlint": "^1.74.0",
+        "typebox": "^1.3.6",
         "typescript": "^7.0.2",
         "vitest": "^4.1.0"
     },
     "peerDependencies": {
+        "@earendil-works/pi-coding-agent": "*",
         "typebox": "*"
     },
     "engines": {
@@ -50,10 +75,7 @@
     },
     "pi": {
         "extensions": [
-            "./src/extension/index.ts"
-        ],
-        "skills": [
-            "./skills"
+            "./dist/extension/index.js"
         ]
     }
 }

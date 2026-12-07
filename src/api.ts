@@ -63,8 +63,6 @@ export interface SpawnCoAgentParams {
     backendOptions?: Record<string, unknown>;
     /** Skip auto-loading the pi-co-agent extension into the child (for bespoke comms) */
     bareHarness?: boolean;
-    /** Extra metadata labels to attach (merged over the auto co-agent labels) */
-    labels?: Record<string, string>;
 }
 
 /**
