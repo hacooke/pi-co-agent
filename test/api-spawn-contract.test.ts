@@ -14,6 +14,7 @@ import {
     resolveCoAgentStateRoot,
     type ApiOpts,
 } from 'pi-co-agent/api.js';
+import type { HerdrSpawnResult } from 'pi-co-agent/types.js';
 import { InboxStore } from 'pi-co-agent/inbox/index.js';
 import { HerdrBackend } from 'pi-co-agent/backends/herdr/index.js';
 import type { CommandExecutor } from 'pi-co-agent/backends/command-executor.js';
@@ -428,5 +429,244 @@ describe('spawn contract', () => {
         // The launched worker must not be left running with no reply path.
         const killCmd = captured.find(c => c[1] === 'kill');
         expect(killCmd).toEqual(['hc', 'kill', 't-spawn']);
+    });
+
+    describe('space resolution integration (exact match only)', () => {
+        it('spawn reuses existing space ID when exact directory match exists', async () => {
+            const projectDir = '/home/user/project';
+            const existingSpaceId = 'sp-existing-123';
+            let capturedRunCmd: string[] | undefined;
+            let capturedAppLsCalls = 0;
+
+            const executor: CommandExecutor = async args => {
+                captured.push(args);
+                const cmd = args[0];
+                if (cmd === 'herdr-app' && args[1] === 'ls') {
+                    capturedAppLsCalls++;
+                    return {
+                        stdout: JSON.stringify({
+                            spaces: [{ id: existingSpaceId, folder: projectDir }],
+                        }),
+                        stderr: '',
+                        exitCode: 0,
+                    };
+                }
+                if (args[0] === 'hc' && args[1] === 'run') {
+                    capturedRunCmd = args;
+                    return {
+                        stdout: JSON.stringify({ address: 't-1', agent: 'w-1' }),
+                        stderr: '',
+                        exitCode: 0,
+                    };
+                }
+                if (args[0] === 'hc' && args[1] === 'ls') {
+                    return { stdout: JSON.stringify({ terminals: [] }), stderr: '', exitCode: 0 };
+                }
+                return { stdout: '', stderr: '', exitCode: 0 };
+            };
+
+            const backend = new HerdrBackend({
+                executor,
+                defaultTimeoutMs: 300000,
+                defaultEnv: {},
+                defaultCwd: process.cwd(),
+            });
+
+            const result = await backend.spawn(
+                { name: 'dev', directory: projectDir, backendOptions: { herdr: {} } },
+                ['pi', '--', 'task']
+            );
+
+            expect(result.ok).toBe(true);
+            expect(capturedRunCmd).toBeDefined();
+            const runCmd = capturedRunCmd!;
+            // Assert --cwd matches target directory
+            const cwdIdx = runCmd.indexOf('--cwd');
+            expect(cwdIdx).toBeGreaterThan(0);
+            expect(runCmd[cwdIdx + 1]).toBe(projectDir);
+            // Assert --label herdr.space= uses the EXISTING space id
+            const labelIdx = runCmd.indexOf('--label');
+            expect(labelIdx).toBeGreaterThan(0);
+            expect(runCmd[labelIdx + 1]).toBe(`herdr.space=${existingSpaceId}`);
+            // herdr-app ls called twice: once in deriveSpaceFromDirectory, once in findAndRenameTab (background)
+            expect(capturedAppLsCalls).toBe(2);
+            // Spawn result should carry the reused space id
+            if (result.ok) expect((result.value as HerdrSpawnResult).space).toBe(existingSpaceId);
+        });
+
+        it('spawn creates NEW space ID when only parent directory space exists (no exact match)', async () => {
+            const projectDir = '/home/user/project';
+            const subDir = '/home/user/project/subdir';
+            const parentSpaceId = 'sp-parent-456';
+            let capturedRunCmd: string[] | undefined;
+            let capturedAppLsCalls = 0;
+
+            const executor: CommandExecutor = async args => {
+                captured.push(args);
+                const cmd = args[0];
+                if (cmd === 'herdr-app' && args[1] === 'ls') {
+                    capturedAppLsCalls++;
+                    // Only parent directory has a space
+                    return {
+                        stdout: JSON.stringify({
+                            spaces: [{ id: parentSpaceId, folder: projectDir }],
+                        }),
+                        stderr: '',
+                        exitCode: 0,
+                    };
+                }
+                if (args[0] === 'hc' && args[1] === 'run') {
+                    capturedRunCmd = args;
+                    return {
+                        stdout: JSON.stringify({ address: 't-2', agent: 'w-2' }),
+                        stderr: '',
+                        exitCode: 0,
+                    };
+                }
+                if (args[0] === 'hc' && args[1] === 'ls') {
+                    return { stdout: JSON.stringify({ terminals: [] }), stderr: '', exitCode: 0 };
+                }
+                return { stdout: '', stderr: '', exitCode: 0 };
+            };
+
+            const backend = new HerdrBackend({
+                executor,
+                defaultTimeoutMs: 300000,
+                defaultEnv: {},
+                defaultCwd: process.cwd(),
+            });
+
+            const result = await backend.spawn(
+                { name: 'dev', directory: subDir, backendOptions: { herdr: {} } },
+                ['pi', '--', 'task']
+            );
+
+            expect(result.ok).toBe(true);
+            expect(capturedRunCmd).toBeDefined();
+            const runCmd = capturedRunCmd!;
+            // Assert --cwd matches target directory (subDir)
+            const cwdIdx = runCmd.indexOf('--cwd');
+            expect(cwdIdx).toBeGreaterThan(0);
+            expect(runCmd[cwdIdx + 1]).toBe(subDir);
+            // Assert --label herdr.space= uses a NEWLY GENERATED space id (sp + 32 hex), NOT parentSpaceId
+            const labelIdx = runCmd.indexOf('--label');
+            expect(labelIdx).toBeGreaterThan(0);
+            const spaceLabel = runCmd[labelIdx + 1];
+            expect(spaceLabel).toMatch(/^herdr\.space=sp[0-9a-f]{32}$/);
+            expect(spaceLabel).not.toBe(`herdr.space=${parentSpaceId}`);
+            // herdr-app ls called twice: once in deriveSpaceFromDirectory, once in findAndRenameTab (background)
+            expect(capturedAppLsCalls).toBe(2);
+            // Spawn result should carry the new space id
+            if (result.ok) {
+                expect((result.value as HerdrSpawnResult).space).toMatch(/^sp[0-9a-f]{32}$/);
+                expect((result.value as HerdrSpawnResult).space).not.toBe(parentSpaceId);
+            }
+        });
+
+        it('spawn uses explicit space from backendOptions when provided', async () => {
+            const explicitSpaceId = 'sp-explicit-789';
+            let capturedRunCmd: string[] | undefined;
+
+            const executor: CommandExecutor = async args => {
+                captured.push(args);
+                if (args[0] === 'hc' && args[1] === 'run') {
+                    capturedRunCmd = args;
+                    return {
+                        stdout: JSON.stringify({ address: 't-3', agent: 'w-3' }),
+                        stderr: '',
+                        exitCode: 0,
+                    };
+                }
+                if (args[0] === 'hc' && args[1] === 'ls') {
+                    return { stdout: JSON.stringify({ terminals: [] }), stderr: '', exitCode: 0 };
+                }
+                if (args[0] === 'herdr-app' && args[1] === 'ls') {
+                    // Should NOT be called when explicit space is provided
+                    return { stdout: JSON.stringify({ spaces: [] }), stderr: '', exitCode: 0 };
+                }
+                return { stdout: '', stderr: '', exitCode: 0 };
+            };
+
+            const backend = new HerdrBackend({
+                executor,
+                defaultTimeoutMs: 300000,
+                defaultEnv: {},
+                defaultCwd: process.cwd(),
+            });
+
+            const result = await backend.spawn(
+                {
+                    name: 'dev',
+                    directory: '/any/dir',
+                    backendOptions: { herdr: { space: explicitSpaceId } },
+                },
+                ['pi', '--', 'task']
+            );
+
+            expect(result.ok).toBe(true);
+            expect(capturedRunCmd).toBeDefined();
+            const runCmd = capturedRunCmd!;
+            const labelIdx = runCmd.indexOf('--label');
+            expect(labelIdx).toBeGreaterThan(0);
+            expect(runCmd[labelIdx + 1]).toBe(`herdr.space=${explicitSpaceId}`);
+            if (result.ok) expect((result.value as HerdrSpawnResult).space).toBe(explicitSpaceId);
+        });
+
+        it('spawn generates fresh space ID when herdr-app ls fails (non-zero exit)', async () => {
+            const subDir = '/home/user/project/subdir';
+            let capturedRunCmd: string[] | undefined;
+            let capturedAppLsCalls = 0;
+
+            const executor: CommandExecutor = async args => {
+                captured.push(args);
+                const cmd = args[0];
+                if (cmd === 'herdr-app' && args[1] === 'ls') {
+                    capturedAppLsCalls++;
+                    // Simulate herdr-app ls failure
+                    return { stdout: '', stderr: 'herdr-app not running', exitCode: 1 };
+                }
+                if (args[0] === 'hc' && args[1] === 'run') {
+                    capturedRunCmd = args;
+                    return {
+                        stdout: JSON.stringify({ address: 't-4', agent: 'w-4' }),
+                        stderr: '',
+                        exitCode: 0,
+                    };
+                }
+                if (args[0] === 'hc' && args[1] === 'ls') {
+                    return { stdout: JSON.stringify({ terminals: [] }), stderr: '', exitCode: 0 };
+                }
+                return { stdout: '', stderr: '', exitCode: 0 };
+            };
+
+            const backend = new HerdrBackend({
+                executor,
+                defaultTimeoutMs: 300000,
+                defaultEnv: {},
+                defaultCwd: process.cwd(),
+            });
+
+            const result = await backend.spawn(
+                { name: 'dev', directory: subDir, backendOptions: { herdr: {} } },
+                ['pi', '--', 'task']
+            );
+
+            expect(result.ok).toBe(true);
+            expect(capturedRunCmd).toBeDefined();
+            const runCmd = capturedRunCmd!;
+            const cwdIdx = runCmd.indexOf('--cwd');
+            expect(cwdIdx).toBeGreaterThan(0);
+            expect(runCmd[cwdIdx + 1]).toBe(subDir);
+            // Assert --label uses a NEWLY GENERATED space id
+            const labelIdx = runCmd.indexOf('--label');
+            expect(labelIdx).toBeGreaterThan(0);
+            const spaceLabel = runCmd[labelIdx + 1];
+            expect(spaceLabel).toMatch(/^herdr\.space=sp[0-9a-f]{32}$/);
+            // herdr-app ls called twice: once in deriveSpaceFromDirectory, once in findAndRenameTab (background)
+            expect(capturedAppLsCalls).toBe(2);
+            if (result.ok) {
+                expect((result.value as HerdrSpawnResult).space).toMatch(/^sp[0-9a-f]{32}$/);
+            }
+        });
     });
 });

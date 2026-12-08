@@ -449,7 +449,7 @@ export class HerdrBackend implements CoAgentBackend {
             for (const space of data.spaces) {
                 if (space.folder) {
                     const spaceDir = await this.resolvePath(space.folder);
-                    if (spaceDir === realDir || realDir.startsWith(spaceDir + '/')) {
+                    if (spaceDir === realDir) {
                         return space.id;
                     }
                 }

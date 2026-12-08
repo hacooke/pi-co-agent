@@ -5,6 +5,17 @@
 External orchestrator and participant API. Generic transport only: no workflow states, report
 schemas, run ids, or SQLite concepts.
 
+## [0.2.1]
+
+### Fixed
+
+- **HCO-81**: Herdr backend space resolution now matches exact directory only. Previously
+  `deriveSpaceFromDirectory` would match a parent directory's space when no exact match existed
+  for the target directory (e.g., spawning in `/project/subdir` would reuse a space created for
+  `/project`). Now it returns `undefined` for non-exact matches, causing a new space to be created
+  (`sp` + 32 hex). The `--label herdr.space=<id>` passed to `hc run` always reflects the exact-match
+  space or a newly generated one — never a parent directory's space.
+
 ### Breaking (custom backend implementors)
 
 - `CoAgentBackend.waitFor` now returns `CoAgentWaitResult` (`{ outcome: 'completed' | 'timeout' |
