@@ -38,6 +38,9 @@ export interface CoAgentConfig {
  * the message tools too if its children can still report through them. */
 export const DEFAULT_REPORT_TOOL_NAMES = ['message_co_agent_parent', 'message_co_agent'] as const;
 
+/** Inbox transport a child must always have; the reply tool arrives via `reportToolNames`. */
+export const CHILD_REQUIRED_TOOLS = ['drain_inbox'] as const;
+
 /** Default config file locations - project local first, then global */
 function configFilePaths(): string[] {
     const paths = [

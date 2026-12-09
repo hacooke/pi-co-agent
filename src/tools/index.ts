@@ -106,7 +106,8 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
             ),
             allowedTools: Type.Optional(
                 Type.Array(Type.String(), {
-                    description: 'Tool allowlist for the co-agent (--tools)',
+                    description:
+                        'Tool allowlist for the co-agent (--tools). The following are automatically included (merged into the list, deduped): your configured report tools (default: message_co_agent_parent, message_co_agent) plus child-required tools (drain_inbox). This list restricts other tools only.',
                 })
             ),
             extensions: Type.Optional(

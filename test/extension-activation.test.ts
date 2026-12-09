@@ -175,6 +175,19 @@ describe('extension child activation', () => {
         await pi.emit('session_shutdown', { reason: 'quit' });
     });
 
+    it('activates the reply tool only when the session vocabulary includes it', async () => {
+        const pi = await loadExtension({
+            spawnRecordRetry: { attempts: 1, delayMs: 0 },
+            reportToolNames: ['workflow_status'],
+        });
+        await store.setMeta(CHILD_KEY, { parentKey: 'runner-r1' });
+        await pi.emit('session_start', { reason: 'startup' });
+
+        expect(pi.active.has('drain_inbox')).toBe(true);
+        expect(pi.active.has('message_co_agent_parent')).toBe(false);
+        await pi.emit('session_shutdown', { reason: 'quit' });
+    });
+
     it('re-checks a late spawn record once before the quiet-run nudge decision', async () => {
         // Session start gets one cheap attempt, so a record written immediately
         // afterwards is only found by the single settle re-check.

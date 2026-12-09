@@ -38,6 +38,7 @@ import {
     getResolvedCoAgentConfig,
     normalizeReportToolNames,
     DEFAULT_REPORT_TOOL_NAMES,
+    CHILD_REQUIRED_TOOLS,
     CO_AGENT_DOORBELL,
     type SpawnRecordLookupOptions,
 } from '../index.js';
@@ -302,7 +303,8 @@ export default function (pi: ExtensionAPI, options: CoAgentExtensionOptions = {}
     function applyChildPath(state: ChildPathState): boolean {
         if (state === 'active' && childPathState !== 'active') {
             childPathState = 'active';
-            activateTools(pi, ['message_co_agent_parent', 'drain_inbox']);
+            // Mirrors the harness --tools merge: reply tool from the vocabulary, transport always.
+            activateTools(pi, [...new Set([...commsToolNames, ...CHILD_REQUIRED_TOOLS])]);
         } else if (state === 'inactive') {
             childPathState = 'inactive';
         }

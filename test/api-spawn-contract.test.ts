@@ -669,4 +669,55 @@ describe('spawn contract', () => {
             }
         });
     });
+
+    describe('allowedTools merging with reporting tools', () => {
+        it('merges report tools and drain_inbox, trimming and deduping', async () => {
+            await spawnCoAgentTask(
+                {
+                    name: 'dev',
+                    prompt: 'Do the task',
+                    directory: '/tmp',
+                    allowedTools: ['read', 'write', 'drain_inbox', ' read '],
+                },
+                opts
+            );
+
+            const runCmd = captured.find(c => c[1] === 'run')!;
+            const harness = runCmd.slice(runCmd.indexOf('--') + 1);
+            const toolsIndex = harness.indexOf('--tools');
+            expect(harness[toolsIndex + 1]).toBe(
+                'read,write,drain_inbox,message_co_agent_parent,message_co_agent'
+            );
+        });
+
+        it('a custom vocabulary keeps message_co_agent_parent out', async () => {
+            initCoAgentApi({ backend: 'herdr', reportToolNames: ['workflow_status'] });
+
+            await spawnCoAgentTask(
+                {
+                    name: 'dev',
+                    prompt: 'Do the task',
+                    directory: '/tmp',
+                    allowedTools: ['read', 'write'],
+                },
+                opts
+            );
+
+            const runCmd = captured.find(c => c[1] === 'run')!;
+            const harness = runCmd.slice(runCmd.indexOf('--') + 1);
+            const toolsIndex = harness.indexOf('--tools');
+            expect(harness[toolsIndex + 1]).toBe('read,write,workflow_status,drain_inbox');
+        });
+
+        it('no allowedTools means no --tools flag; report tools go via env', async () => {
+            await spawnCoAgentTask({ name: 'dev', prompt: 'Do the task', directory: '/tmp' }, opts);
+
+            const runCmd = captured.find(c => c[1] === 'run')!;
+            const harness = runCmd.slice(runCmd.indexOf('--') + 1);
+            expect(harness).not.toContain('--tools');
+            expect(harness).toContain(
+                'PI_CO_AGENT_REPORT_TOOLS=["message_co_agent_parent","message_co_agent"]'
+            );
+        });
+    });
 });

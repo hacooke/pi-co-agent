@@ -14,6 +14,7 @@ import {
     resolveCoAgentConfig,
     normalizeReportToolNames,
     DEFAULT_REPORT_TOOL_NAMES,
+    CHILD_REQUIRED_TOOLS,
     type ResolvedCoAgentConfig,
 } from './config.js';
 import type { CoAgentConfig } from './config.js';
@@ -56,7 +57,10 @@ export interface SpawnCoAgentParams {
     prompt: string;
     /** Working directory for the agent */
     directory?: string;
-    /** Tool allowlist for the Pi worker (for --tools flag) */
+    /**
+     * Tool allowlist for the Pi worker (for --tools flag). Your report tools and
+     * `drain_inbox` are always merged in; everything else here is a real restriction.
+     */
     allowedTools?: string[];
     /** Pi extensions to load (for -e/--extension flags) */
     extensions?: string[];
@@ -542,8 +546,14 @@ function coAgentExtensionPath(): string | undefined {
 /**
  * Build the pi harness command from spawn parameters.
  * Returns the full command array: `env K=V ... <piBinary> [flags] -- prompt`.
+ *
+ * `reportToolNames` is the already-resolved reporting vocabulary; when omitted only
+ * `drain_inbox` is merged into `--tools`, so external callers must resolve it.
  */
-export function buildHarnessCommand(params: SpawnCoAgentParams): string[] {
+export function buildHarnessCommand(
+    params: SpawnCoAgentParams,
+    reportToolNames?: readonly string[]
+): string[] {
     const args: string[] = [];
 
     // Child environment (inbox state root, backend kind, ...) is forwarded
@@ -569,8 +579,19 @@ export function buildHarnessCommand(params: SpawnCoAgentParams): string[] {
     }
 
     // Tools
+    // Report tools and the inbox transport must survive --tools filtering.
     if (params.allowedTools?.length) {
-        args.push('--tools', params.allowedTools.join(','));
+        const trimAndFilter = (arr: readonly string[]): string[] =>
+            arr.map(t => t.trim()).filter(t => t.length > 0);
+        let effectiveTools = trimAndFilter(params.allowedTools);
+        const requiredTools: string[] = [];
+        if (reportToolNames?.length) requiredTools.push(...trimAndFilter(reportToolNames));
+        requiredTools.push(...trimAndFilter(CHILD_REQUIRED_TOOLS));
+        const requiredSet = new Set(requiredTools);
+        const allowedSet = new Set(effectiveTools);
+        for (const tool of requiredSet) allowedSet.add(tool);
+        effectiveTools = [...allowedSet];
+        args.push('--tools', effectiveTools.join(','));
     }
 
     // Extensions
@@ -741,8 +762,14 @@ export async function spawnCoAgentTask(
     // and a parent — terminal or logical — to report to)
     const promptPrefix =
         params.bareHarness || (!parentAddr && !parentKey) ? '' : coAgentPromptPrefix();
+    const effectiveReportToolNames =
+        normalizeReportToolNames(params.reportToolNames) ??
+        getResolvedCoAgentConfig().reportToolNames;
     const env = await resolveSpawnEnv(params, backend.kind, opts);
-    const harness = buildHarnessCommand({ ...params, prompt: promptPrefix + params.prompt, env });
+    const harness = buildHarnessCommand(
+        { ...params, prompt: promptPrefix + params.prompt, env },
+        effectiveReportToolNames
+    );
     const result = await backend.spawn(spawnParams, harness);
     // A successful spawn wires up both sides of the inbox: the child's inbox
     // (created before the child can drain, so early parent messages are never
