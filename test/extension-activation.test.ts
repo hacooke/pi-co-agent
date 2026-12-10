@@ -66,6 +66,9 @@ function makePi(): {
     };
 }
 
+/** Makes the shared backend's waitFor block until aborted. */
+let blockWait = false;
+
 /** Backend with a fixed terminal identity, so the child key resolves locally. */
 class ActivationBackend implements CoAgentBackend {
     readonly kind = 'activation-test';
@@ -102,8 +105,16 @@ class ActivationBackend implements CoAgentBackend {
         };
     }
 
-    async waitFor(): Promise<{ outcome: 'completed' }> {
-        return { outcome: 'completed' };
+    async waitFor(
+        _handle?: CoAgentHandle,
+        opts?: { signal?: AbortSignal }
+    ): Promise<{ outcome: 'completed' | 'aborted' }> {
+        if (!blockWait) return { outcome: 'completed' };
+        return new Promise(resolve =>
+            opts?.signal?.addEventListener('abort', () => resolve({ outcome: 'aborted' }), {
+                once: true,
+            })
+        );
     }
 
     async interrupt(): Promise<{ ok: true; value: undefined }> {
@@ -218,6 +229,26 @@ describe('extension child activation', () => {
         const settle = await pi.emit('agent_before_settle', {});
         expect(settle).toBeUndefined();
         expect(getMeta).not.toHaveBeenCalled();
+        await pi.emit('session_shutdown', { reason: 'quit' });
+    });
+
+    it('interrupts an in-flight wait when mail is injected', async () => {
+        const pi = await loadExtension({ spawnRecordRetry: { attempts: 1, delayMs: 0 } });
+        await pi.emit('session_start', { reason: 'startup' });
+        await pi.emit('before_agent_start', {});
+
+        // Same module instance the extension initialised (loadExtension resets modules).
+        const api = await import('pi-co-agent/api.js');
+        blockWait = true;
+        const waiting = api.waitForCoAgent('t-child');
+        await store.send(CHILD_KEY, { from: 'external', type: 'steer', body: 'new mail' });
+        await pi.emit('agent_before_settle', {});
+
+        const result = await waiting;
+        blockWait = false;
+        expect(result.ok && result.value.kind).toBe('interrupted');
+        expect(result.ok && result.value.error).toBe('wait interrupted by new co-agent mail');
+        expect(result.ok && result.value.interruptedByUser).toBe(false);
         await pi.emit('session_shutdown', { reason: 'quit' });
     });
 

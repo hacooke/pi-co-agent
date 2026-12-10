@@ -1389,8 +1389,9 @@ export interface WaitSnapshot {
     /** Derived from `kind`: true for `timeout` and `fault`, when the wait did
      * not observe the agent stopping. False for success and for aborts. */
     timedOut: boolean;
-    /** True when the wait was aborted by user input (steering pause); the
-     * agent had not necessarily stopped working — re-wait after handling */
+    /** True when the wait was aborted by user input (steering pause); false
+     * when inbound mail interrupted it. Either way the agent had not
+     * necessarily stopped working — re-wait after handling. */
     interruptedByUser: boolean;
     /** True when the wait was aborted by the caller-supplied AbortSignal
      * (workflow node timeout, run cancellation). Distinct from `timedOut`. */
@@ -1416,12 +1417,19 @@ interface WaitOutcome {
     error?: string | undefined;
 }
 
+/** Abort reason used when inbound mail interrupts a wait (shared with the extension). */
+export const WAIT_INTERRUPTED_BY_MAIL = 'wait interrupted by new co-agent mail';
+
 /** Build a consistent outcome: `kind` is authoritative, booleans derive from it. */
-function waitOutcome(kind: WaitKind, error?: string | undefined): WaitOutcome {
+function waitOutcome(
+    kind: WaitKind,
+    error?: string | undefined,
+    interruptedBy: 'user' | 'mail' = 'user'
+): WaitOutcome {
     return {
         kind,
         timedOut: kind === 'timeout' || kind === 'fault',
-        interruptedByUser: kind === 'interrupted',
+        interruptedByUser: kind === 'interrupted' && interruptedBy === 'user',
         ...(kind === 'aborted' ? { aborted: true } : {}),
         ...(error !== undefined ? { error } : {}),
     };
@@ -1534,9 +1542,9 @@ const activeWaitControllers = new Set<AbortController>();
  * with its snapshot, the user's message gets processed, the model can re-wait.
  * Returns the number of waits aborted.
  */
-export function pauseActiveWaits(): number {
+export function pauseActiveWaits(reason?: string): number {
     const count = activeWaitControllers.size;
-    for (const controller of activeWaitControllers) controller.abort();
+    for (const controller of activeWaitControllers) controller.abort(reason);
     activeWaitControllers.clear();
     return count;
 }
@@ -1575,13 +1583,17 @@ export async function waitForCoAgent(
             controller.signal
         );
 
+        const interruptedReason = getInterruptedReason(controller.signal);
+        const interruptedBy =
+            controller.signal.reason === WAIT_INTERRUPTED_BY_MAIL ? 'mail' : 'user';
+
         if (raced.kind === 'aborted') {
             return ok(
                 await buildWaitSnapshot(
                     backendId,
                     callerAborted
                         ? waitOutcome('aborted', 'wait aborted by caller signal')
-                        : waitOutcome('interrupted', 'wait aborted by user input'),
+                        : waitOutcome('interrupted', interruptedReason, interruptedBy),
                     opts
                 )
             );
@@ -1600,11 +1612,20 @@ export async function waitForCoAgent(
             : controller.signal.aborted
               ? 'interrupted'
               : result.outcome;
-        return ok(await buildWaitSnapshot(backendId, waitOutcome(kind, result.error), opts));
+        const error = kind === 'interrupted' ? interruptedReason : result.error;
+        return ok(
+            await buildWaitSnapshot(backendId, waitOutcome(kind, error, interruptedBy), opts)
+        );
     } finally {
         callerSignal?.removeEventListener('abort', abortFromCaller);
         activeWaitControllers.delete(controller);
     }
+}
+
+/** Read the abort reason from the controller signal for the snapshot error text. */
+function getInterruptedReason(signal: AbortSignal): string {
+    const reason = signal.reason;
+    return typeof reason === 'string' && reason.length > 0 ? reason : 'wait aborted by user input';
 }
 
 /** Re-export types for convenience */

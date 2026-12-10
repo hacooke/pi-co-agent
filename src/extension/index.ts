@@ -27,6 +27,7 @@ import {
     collectMailForInjection,
     ackCoAgentMail,
     pauseActiveWaits,
+    WAIT_INTERRUPTED_BY_MAIL,
     getSelfSpawnRecordWithRetry,
     resolveSelfInboxKey,
     getInboxStore,
@@ -153,6 +154,7 @@ export default function (pi: ExtensionAPI, options: CoAgentExtensionOptions = {}
             { customType: MAIL_CUSTOM_TYPE, content: collected.mail, display: true },
             isRunning ? { deliverAs: 'steer' } : { deliverAs: 'followUp', triggerTurn: true }
         );
+        if (isRunning) pauseActiveWaits(WAIT_INTERRUPTED_BY_MAIL);
         await ackCoAgentMail(collected.messageIds);
     }
 
@@ -352,6 +354,7 @@ export default function (pi: ExtensionAPI, options: CoAgentExtensionOptions = {}
                 triggerTurn: true,
             }
         );
+        if (isRunning) pauseActiveWaits(WAIT_INTERRUPTED_BY_MAIL);
         await ackCoAgentMail(collected.messageIds);
         return { action: 'handled' };
     });
@@ -409,6 +412,9 @@ export default function (pi: ExtensionAPI, options: CoAgentExtensionOptions = {}
         // after the first successful communication.
         coAgentToolUsedSinceLastSettle = false;
         if (entries.length === 0) return;
+        // Mail injected mid-run aborts any in-flight wait so the new mail is
+        // processed immediately rather than waiting for the current turn to end.
+        if (isRunning && collected) pauseActiveWaits(WAIT_INTERRUPTED_BY_MAIL);
         // Ack after the entries are built. This minimizes — but does not
         // eliminate — the crash window: a crash after ack but before pi commits
         // the returned entries still loses that mail (pi has no post-commit

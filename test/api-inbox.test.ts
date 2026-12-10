@@ -435,6 +435,7 @@ describe('api inbox delivery', () => {
             expect(result.value.interruptedByUser).toBe(true);
             expect(result.value.timedOut).toBe(false);
             expect(result.value.turn).toBe(3);
+            expect(result.value.error).toBe('wait aborted by user input');
         }
     });
 

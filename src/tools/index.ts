@@ -354,7 +354,7 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
         name: 'wait_co_agent',
         label: 'Wait For Co-Agent',
         description:
-            "Block until a co-agent's program stops working (idle or finished). Use instead of polling, sleeping, or reading the terminal. Any mail waiting when the wait returns is included in the result (from any co-agent, not only the one waited on). User input pauses the wait: if your human steers mid-wait, the call returns a state snapshot immediately.",
+            "Block until a co-agent's program stops working (idle or finished). Prefer ending your turn — inbound mail wakes you and starts a new turn; use wait only when you must block.",
         defaultActive: false,
         parameters: Type.Object({
             backendId: Type.String({ description: 'Terminal address of the co-agent' }),
@@ -379,6 +379,10 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
                 parts.push(
                     'Paused: your user sent a message mid-wait. Handle it, then wait again if needed.'
                 );
+            } else if (snap.kind === 'interrupted') {
+                parts.push(
+                    'Paused: new co-agent mail arrived mid-wait. Handle it, then wait again if needed.'
+                );
             } else if (snap.kind === 'fault') {
                 parts.push(
                     'Wait failed with a backend fault (not a timeout). Do not re-wait until the backend is reachable.'
@@ -390,7 +394,8 @@ export function registerCoAgentTools(pi: ExtensionAPI): void {
             } else {
                 parts.push('Co-agent stopped working.');
             }
-            if (snap.error) parts.push(`Wait detail: ${snap.error}`);
+            // An interrupt's reason is already the headline above; detail adds it twice.
+            if (snap.error && snap.kind !== 'interrupted') parts.push(`Wait detail: ${snap.error}`);
             const agentStatus = statusText(snap.agentStatus);
             const stateBits = [
                 snap.state ? `state=${snap.state}` : undefined,
