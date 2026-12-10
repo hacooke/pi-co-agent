@@ -93,7 +93,7 @@ key and the options — it is the only call that writes a mailbox _and_ its meta
 | `inboxKeyOf(address, name?)`                        | Derive an inbox key from terminal identity                                 |
 | `getInboxStore(opts?)`                              | The `InboxStore` instance                                                  |
 | `setSessionStartedAt(ms)` / `getSessionStartedAt()` | Mark when the session began (mail ageing)                                  |
-| `pauseActiveWaits()`                                | Abort in-flight waits (what user input does)                               |
+| `pauseActiveWaits(reason?)`                         | Abort in-flight waits (user input or injected mail)                        |
 | `shouldNudgeQuietRun(state)`                        | Quiet-run nudge decision (pure)                                            |
 | `buildCoAgentNudge(reportToolName?)`                | Nudge text naming that report tool (default `message_co_agent_parent`)     |
 | `selectNudgeReportTool(reportToolNames?)`           | Report tool the nudge names: the first configured tool                     |
@@ -110,7 +110,7 @@ interface SpawnCoAgentParams {
     prompt: string;
     skills?: string[];
     directory?: string;
-    allowedTools?: string[];
+    allowedTools?: string[]; // reporting tools + drain_inbox are always added
     extensions?: string[];
     model?: string;
     thinking?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -208,7 +208,7 @@ type WaitKind = 'success' | 'timeout' | 'fault' | 'aborted' | 'interrupted';
 interface WaitSnapshot {
     kind: WaitKind; // branch on this, not on prose in `error`
     timedOut: boolean; // derived: true for timeout and fault
-    interruptedByUser: boolean; // aborted by user input (steering pause)
+    interruptedByUser: boolean; // user input paused the wait; false for mail
     aborted?: boolean; // aborted by the caller-supplied AbortSignal
     error?: string; // backend failure text, preserved on timeout/failure
     state?: string; // terminal state, e.g. "live"
@@ -228,7 +228,8 @@ states are distinct:
 - backend fault: `kind: 'fault'`, `timedOut: true`, backend text in `error`
   (permanent — fail the node instead of re-waiting forever)
 - caller abort: `kind: 'aborted'`, `aborted: true`, `timedOut: false`; steering pause gives
-  `kind: 'interrupted'` and `interruptedByUser: true`
+  `kind: 'interrupted'` and `interruptedByUser: true`, an inbound-mail interrupt gives
+  `kind: 'interrupted'` and `interruptedByUser: false`
 
 The backend supplies the classification structurally: `waitFor` returns
 `{ outcome: 'completed' | 'timeout' | 'fault' | 'aborted', error? }` (see
@@ -238,9 +239,11 @@ Malformed results and a legacy 0.1-shaped `{ ok: false }` are normalized to `fau
 `{ ok: true }` maps to `completed`, because under the 0.1 contract a resolved wait meant the
 program stopped working. Neither path can produce an undefined outcome.
 
-In-flight waits are also registered so `pauseActiveWaits()` (called by the extension on user input,
-and by any host that can observe user input) aborts them: the wait returns immediately with
-`interruptedByUser: true` instead of blocking until timeout.
+In-flight waits are also registered so `pauseActiveWaits(reason?)` aborts them: the wait returns
+immediately with `kind: 'interrupted'` instead of blocking until timeout. The extension calls it on
+user input (`interruptedByUser: true`, the default wording) and when it injects inbound mail
+(`interruptedByUser: false`, `WAIT_INTERRUPTED_BY_MAIL`), so a report is never stuck behind a wait.
+A host that injects mail itself should call it with its own reason.
 
 ### Logical participants (non-terminal parents)
 
@@ -428,7 +431,7 @@ Store methods: `hasInbox`, `ensureInbox`, `send`, `drain`, `ack`, `pendingCount`
 
 - watches the inbox and injects mail (`fs.watch`, idle → follow-up turn, busy → steer)
 - drains at `agent_before_settle` and nudges quiet co-agents
-- aborts waits on user input (`pauseActiveWaits`)
+- aborts waits on user input and on injected mail (`pauseActiveWaits`)
 - marks mail older than the session start when injecting
 
 ### Quiet-run nudge
@@ -512,6 +515,7 @@ Backends own no metadata: identity is the terminal name/address, and spawn-time 
 | Ack store unavailable             | `ok: false` (`ackCoAgentMessages` returns, never throws)                      |
 | Wait aborted by caller signal     | `ok: true` snapshot with `aborted: true`                                      |
 | Wait interrupted by user input    | `ok: true` snapshot with `interruptedByUser: true`                            |
+| Wait interrupted by mail          | `ok: true` snapshot with `interruptedByUser: false`                           |
 | Close a missing/finished terminal | `ok: true` (idempotent); inbox purged                                         |
 | Failed kill, terminal still live  | `ok: false`; inbox and spawn record left intact                               |
 | Failed kill, state unverifiable   | `ok: false` (transport fault); no purge, retry the close                      |

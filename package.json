@@ -1,6 +1,6 @@
 {
     "name": "@hacooke/pi-co-agent",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "Co-agent spawning and communication with pluggable backends (herdr; rex, tmux planned)",
     "keywords": [
         "agent-orchestration",

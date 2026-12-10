@@ -1,6 +1,9 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2026-12-10
+
+Waits yield to incoming mail, a tool allow list can no longer silence a co-agent, and the package
+root is importable outside Pi.
 
 ### Breaking (public root export)
 
@@ -11,21 +14,38 @@
   imports (API, inbox, backends, config) are now typebox-free; the bundled extension imports the
   tools helper directly.
 
+### Added
+
+- **Inbound mail interrupts waits (HCO-112):** mail injected into a running session aborts any
+  in-flight `waitForCoAgent` call, which returns `kind: 'interrupted'` instead of blocking until
+  its timeout. Applies when the pi-co-agent extension is loaded and the session has an inbox.
+  `pauseActiveWaits` takes an optional reason, and `WAIT_INTERRUPTED_BY_MAIL` is the mail reason
+  the extension uses at each injection site (watcher flush, legacy doorbell, turn-end drain).
+- **A tool allow list cannot silence a co-agent (HCO-82):** `--tools` always keeps the effective
+  report tools plus `CHILD_REQUIRED_TOOLS`, so `allowedTools` restricts only the tools a host means
+  to restrict. `message_co_agent_parent` follows `reportToolNames` (`CHILD_REQUIRED_TOOLS` is now
+  `drain_inbox` only), letting a host that reports through its own tool
+  (`reportToolNames: ['workflow_status']`) keep the parent-reply tool out of the child, and the
+  child's session-start activation mirrors the same lists instead of a hard-coded pair.
+
+### Changed
+
+- `WaitSnapshot.interruptedByUser` is true only when user input paused the wait; a mail interrupt
+  reports `false`, and `wait_co_agent` names incoming mail rather than the user as the cause.
+- `wait_co_agent` and the co-agent protocol preamble steer agents towards ending their turn
+  (mail wakes them) instead of blocking on a wait. A wait still returns early on mail or user
+  input, and no longer repeats an interrupt reason in a separate `Wait detail:` line.
+
+### Fixed
+
+- **HCO-81:** herdr space resolution matches `space.folder` exactly; a target directory without its
+  own space gets a new one (`sp` + 32 hex) instead of inheriting an ancestor's space. The earlier
+  failure to see the fix live was a stale `dist/` build, not the source.
+
 ## [0.2.0]
 
 External orchestrator and participant API. Generic transport only: no workflow states, report
 schemas, run ids, or SQLite concepts.
-
-## [0.2.1]
-
-### Fixed
-
-- **HCO-81**: Herdr backend space resolution now matches exact directory only. Previously
-  `deriveSpaceFromDirectory` would match a parent directory's space when no exact match existed
-  for the target directory (e.g., spawning in `/project/subdir` would reuse a space created for
-  `/project`). Now it returns `undefined` for non-exact matches, causing a new space to be created
-  (`sp` + 32 hex). The `--label herdr.space=<id>` passed to `hc run` always reflects the exact-match
-  space or a newly generated one — never a parent directory's space.
 
 ### Breaking (custom backend implementors)
 
