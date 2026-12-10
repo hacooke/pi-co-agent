@@ -3,7 +3,11 @@
  *
  * Main exports:
  * - Backend interface + implementations
- * - High-level API + tools
+ * - High-level API
+ *
+ * NOT exported here: `registerCoAgentTools` / `activateTools`.
+ * They import `typebox`, which Pi provides only to the in-process extension.
+ * Import them from the `./tools` subpath instead.
  */
 
 // Backend interface + implementations (used by pi-workflows)
@@ -27,9 +31,6 @@ export {
     createDefaultBackendContext,
 } from './backends/index.js';
 export { HerdrBackend } from './backends/herdr/index.js';
-
-// Tools (used by standalone agents)
-export { registerCoAgentTools, activateTools } from './tools/index.js';
 
 // Config loading (usable by processes external to Pi)
 export * from './config.js';

@@ -22,8 +22,6 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import fs from 'node:fs';
 import {
     initCoAgentApi,
-    registerCoAgentTools,
-    activateTools,
     quarantineCoAgentInbox,
     setSessionStartedAt,
     collectMailForInjection,
@@ -42,6 +40,9 @@ import {
     CO_AGENT_DOORBELL,
     type SpawnRecordLookupOptions,
 } from '../index.js';
+// Tools live on their own entry: only this path imports `typebox`, which Pi
+// supplies to the in-process extension but not to resolver/runner children.
+import { registerCoAgentTools, activateTools } from '../tools/index.js';
 
 /** Custom message type used for injected inbox mail */
 const MAIL_CUSTOM_TYPE = 'co-agent-mail';

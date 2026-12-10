@@ -12,7 +12,7 @@ import {
 } from 'pi-co-agent';
 ```
 
-Everything is ESM. The package exports the high-level API, the inbox plane, the backend interface, and the tool registration helper.
+Everything is ESM. The package exports the high-level API, the inbox plane, and the backend interface. The tool registration helper is on the `pi-co-agent/tools` subpath: it imports `typebox`, which Pi provides only to the in-process extension, so the package root must stay typebox-free for resolver/runner child processes that import it.
 
 ## Initialisation
 
@@ -20,7 +20,8 @@ Call once per process before any other call — in a Pi extension that is `sessi
 
 ```typescript
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { initCoAgentApi, registerCoAgentTools } from 'pi-co-agent';
+import { initCoAgentApi } from 'pi-co-agent';
+import { registerCoAgentTools } from 'pi-co-agent/tools';
 
 export default function (pi: ExtensionAPI) {
     pi.on('session_start', async (_event, ctx) => {
@@ -423,7 +424,7 @@ Store methods: `hasInbox`, `ensureInbox`, `send`, `drain`, `ack`, `pendingCount`
 
 ## Using the tools in your own extension
 
-`registerCoAgentTools(pi)` registers all tools inactive except `co_agent_enable`; `activateTools(pi, names)` unlocks specific ones. The bundled extension does more than register tools — if you want its behaviour, load the extension rather than the helper:
+`registerCoAgentTools(pi)` registers all tools inactive except `co_agent_enable`; `activateTools(pi, names)` unlocks specific ones. Both live on the `pi-co-agent/tools` subpath (they need `typebox`, which the package root deliberately does not import). The bundled extension does more than register tools — if you want its behaviour, load the extension rather than the helper:
 
 - watches the inbox and injects mail (`fs.watch`, idle → follow-up turn, busy → steer)
 - drains at `agent_before_settle` and nudges quiet co-agents

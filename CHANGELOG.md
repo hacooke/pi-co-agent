@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Breaking (public root export)
+
+- The package root no longer exports `registerCoAgentTools` / `activateTools`. They moved to the
+  `pi-co-agent/tools` subpath, which stays exported. Reason: `./tools` imports `typebox`, which Pi
+  supplies only to the in-process extension. pi-workflows imports the package root from
+  resolver/runner child processes, where that import failed before any workflow started. Root
+  imports (API, inbox, backends, config) are now typebox-free; the bundled extension imports the
+  tools helper directly.
+
 ## [0.2.0]
 
 External orchestrator and participant API. Generic transport only: no workflow states, report
